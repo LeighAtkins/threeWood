@@ -4,10 +4,9 @@ import { bakeStatic, unifyMaterials } from './bake.js';
 /**
  * The club: a low-poly driver/iron/putter that swings in time with the meter.
  *
- * There is no golfer — just the club, pivoting about where the hands would
- * be. It is driven entirely by one angle, theta (0 = address, negative =
- * backswing, positive = follow-through), so the swing on screen IS the meter:
- * the head meets the ball at the exact moment the marker meets the line.
+ * Classic campers use the meter-driven procedural pivot. The sculpted
+ * golfer overrides it with the baked Blender grip/head attachment each frame,
+ * keeping the club and both hands on the same authored stroke.
  */
 
 export const HANDS_UP = 1.25;    // pivot height above the ball
@@ -152,6 +151,7 @@ export class ClubRig {
       : (o) => new THREE.MeshStandardMaterial({ flatShading: true, transparent: true, ...o });
     const mat = {
       steel: std({ color: 0xe9eef2, roughness: 0.35, metalness: 0.35, emissive: 0x4a5058 }),
+      shaft: std({ color: 0x8e99a6, roughness: 0.45, metalness: 0.35, emissive: 0x30353c }),
       grip: std({ color: 0x1c1f24, roughness: 0.95 }),
       crown: std({ color: 0x1f3a6e, roughness: 0.3, metalness: 0.3, emissive: 0x0c1730 }),
       face: std({ color: 0xcfd6dc, roughness: 0.5, metalness: 0.3, emissive: 0x3a3f45 }),
@@ -164,7 +164,7 @@ export class ClubRig {
 
     // Shaft hangs down -Y from the hands; the head hangs off its tip
     const shaftLen = length - 0.12;
-    const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.015, shaftLen, 6).translate(0, -shaftLen / 2, 0), mat.steel);
+    const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.015, shaftLen, 6).translate(0, -shaftLen / 2, 0), mat.shaft);
     const handle = new THREE.Mesh(new THREE.CylinderGeometry(0.032, 0.026, 0.42, 8).translate(0, -0.15, 0), mat.grip);
     const cap = new THREE.Mesh(new THREE.CylinderGeometry(0.034, 0.034, 0.02, 8).translate(0, 0.065, 0), mat.accent);
     this.wood = buildWood(mat);
@@ -179,6 +179,7 @@ export class ClubRig {
       this.group.add(holder);
     }
     this.group.add(shaft, handle, cap);
+    this.shaft = shaft;this.handle = handle;this.cap = cap;
     this.group.traverse((o) => { if (o.isMesh) o.castShadow = !lite; });
     if (lite) {
       // (emissive is per material: fold it into the colour before unifying)
@@ -220,7 +221,8 @@ export class ClubRig {
    */
   pose(ball, dirX, dirZ, theta, kind, size, opacity, center = null) {
     if (opacity <= 0.01) { this.group.visible = false; return; }
-    this.group.visible = true;
+    this.group.visible = true;this.theta = theta;this.kind = kind;
+    this.handle.position.y = this.cap.position.y = 0;
     this.wood.visible = kind === 'wood';
     this.iron.visible = kind === 'iron';
     this.putter.visible = kind === 'putter';
@@ -258,6 +260,31 @@ export class ClubRig {
     arm.applyQuaternion(this._q.setFromAxisAngle(z, this.armAngle));
     this.group.position.set(cx + arm.x, cy + arm.y, cz + arm.z);
     this.group.scale.setScalar(size);
+  }
+
+  setProportions(realistic) {
+    if (this.realistic === realistic) return;this.realistic = realistic;
+    this.shaft.scale.set(realistic ? .78 : 1, 1, realistic ? .78 : 1);
+    this.handle.scale.set(realistic ? .62 : 1, 1, realistic ? .62 : 1);
+    this.cap.scale.copy(this.handle.scale);
+    for (const material of this.materials) {
+      material.flatShading = !realistic;material.emissiveIntensity = realistic ? .1 : 1;
+      if (!realistic) material.envMap = null;material.needsUpdate = true;
+    }
+    for (const head of [this.wood, this.iron, this.putter]) head.scale.setScalar(realistic ? .8 : 1);
+  }
+
+  /** Follow Blender-authored grip/head/face attachments through the whole stroke. */
+  attachAuthored(grip, head, side, environment = null) {
+    this.setProportions(true);
+    // Seat only the grip sleeve and cap. The shaft endpoints stay on their markers.
+    this.handle.position.y = this.cap.position.y = this.kind === 'putter' ? -.045 : 0;
+    for (const material of this.materials) if (material.envMap !== environment) { material.envMap = environment;material.envMapIntensity = .65;material.needsUpdate = true; }
+    const y = this._y.copy(grip).sub(head), length = y.length();y.normalize();
+    const z = this._z.copy(side).sub(grip).normalize();
+    const x = this._x.crossVectors(y, z).normalize();z.crossVectors(x, y).normalize();
+    this._m.makeBasis(x, y, z);this.group.quaternion.setFromRotationMatrix(this._m);
+    this.group.position.copy(grip);this.group.scale.setScalar(length / this.length);
   }
 
   hide() { this.group.visible = false; }

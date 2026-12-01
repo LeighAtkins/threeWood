@@ -60,6 +60,12 @@ export const CLUBS = BAG.map((def) => {
   club.maxSpeed = solveSpeed(club);
   club.table = POWER_STEPS.map((p) => ({ power: p, ...flight(club, speedAt(club, p)) }));
   club.total = club.table[club.table.length - 1].total;
+  // Equivalent meter readings above 100 represent boosted launch speeds.
+  club.boostTable = [club.table.at(-1)];
+  for (let power = 110; power <= 250; power += 10) {
+    const speed = club.maxSpeed * Math.pow(power / 100, POWER_CURVE);
+    club.boostTable.push({ power, ...flight(club, speed) });
+  }
   return club;
 });
 
@@ -71,10 +77,10 @@ export function clubById(id) {
 
 /** Total distance (carry + roll, flat fairway) at a meter reading. */
 export function distanceAt(club, power, speedFactor = 1) {
-  const t = club.table;
-  if (!t.length) return 0;
-  // A lie that bleeds speed is the same as swinging at a lower meter reading
-  const p = Math.max(0, Math.min(100, power * Math.pow(speedFactor, 1 / POWER_CURVE)));
+  if (!club.table.length) return 0;
+  // Convert the launch speed multiplier to an equivalent table power.
+  const p = Math.max(0, Math.min(100, power)) * Math.pow(speedFactor, 1 / POWER_CURVE);
+  const t = p > 100 ? club.boostTable : club.table;
   if (p <= t[0].power) return t[0].total * (p / t[0].power);
   for (let i = 1; i < t.length; i++) {
     if (p <= t[i].power) {
@@ -82,7 +88,8 @@ export function distanceAt(club, power, speedFactor = 1) {
       return t[i - 1].total + (t[i].total - t[i - 1].total) * f;
     }
   }
-  return t[t.length - 1].total;
+  const last = t[t.length - 1], prev = t[t.length - 2];
+  return last.total + (p - last.power) * (last.total - prev.total) / (last.power - prev.power);
 }
 
 /** Meter reading that sends the ball `distance` yards. Clamped to 4..100. */
@@ -94,6 +101,8 @@ export function powerFor(club, distance, speedFactor = 1) {
   }
   return Math.max(4, Math.min(100, (lo + hi) / 2));
 }
+
+export { powerFor as powerForDistance };
 
 // --- Lies -------------------------------------------------------------------
 

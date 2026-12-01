@@ -1,0 +1,162 @@
+.fishing.lake-game {
+  position: absolute;
+  inset: 0;
+  display: block;
+  padding: 0;
+  z-index: 14;
+  background: #214949;
+  overflow: hidden;
+  color: #fff8e4;
+  font-family: inherit;
+  isolation: isolate;
+}
+.lake-game > canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+.lake-game::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(180deg, #172a305c, transparent 22%, transparent 55%, #092f32b8);
+  z-index: -1;
+}
+.lake-game > canvas {
+  z-index: -2;
+}
+.lake-game header {
+  position: absolute;
+  top: calc(var(--sat, 0px) + 18px);
+  left: 6%;
+  right: 6%;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  text-shadow: 0 2px 6px #18353699;
+}
+.lake-game h2,
+.lake-game h3 {
+  margin: 2px 0;
+  line-height: 1.04;
+  color: #fff6df;
+}
+.lake-game h2 {
+  font-size: clamp(20px, 4vh, 36px);
+}
+.lake-hud {
+  position: absolute;
+  bottom: calc(var(--sab, 0px) + 15px);
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(460px, 90%);
+  box-sizing: border-box;
+  padding: 13px 18px;
+  background: #103c3dec;
+  border: 1px solid #accab27d;
+  border-radius: 16px;
+  box-shadow: 0 5px 22px #133d3959;
+}
+.lake-hud h3 {
+  font-size: clamp(22px, 3.8vh, 35px);
+}
+.lake-hud p {
+  margin: 5px 0 8px;
+  font-size: 13px;
+  line-height: 1.3;
+  color: #edf1dd;
+}
+.lake-exit,
+.lake-action {
+  font: inherit;
+  font-weight: 800;
+  cursor: pointer;
+  border: 0;
+}
+.lake-exit {
+  color: #fffbe7;
+  background: #244844db;
+  padding: 8px 18px;
+  border-radius: 22px;
+}
+.lake-action {
+  display: block;
+  width: 100%;
+  padding: 8px;
+  border-radius: 8px;
+  background: #f8cd81;
+  color: #193d38;
+}
+.lake-action[hidden],
+.lake-game [hidden] {
+  display: none;
+}
+.lake-track,
+.lake-distance {
+  position: relative;
+  background: #436965;
+  height: 9px;
+  border-radius: 10px;
+  margin: 10px 0 12px;
+}
+.lake-track i,
+.lake-distance i {
+  position: absolute;
+  background: #e5b76b;
+  top: 0;
+  bottom: 0;
+  border-radius: 8px;
+}
+.lake-track b {
+  position: absolute;
+  top: -4px;
+  height: 17px;
+  width: 4px;
+  border-radius: 3px;
+  background: white;
+  transform: translateX(-50%);
+}
+.lake-distance {
+  height: 4px;
+  margin: -5px 0 8px;
+  background: #66817a;
+}
+.lake-distance i {
+  left: 0;
+  background: #8ad5a7;
+}
+.lake-game[data-phase='reel'] .lake-track {
+  background: linear-gradient(90deg, #456f72 24%, #519c83 24% 76%, #cd6859 76%);
+}
+.lake-game[data-phase='reel'] .lake-track i {
+  background: transparent;
+}
+.lake-meter-label { display: none; }
+.lake-game[data-phase='reel'] .lake-meter-label {
+  display: block; text-align: left; color: #e7efea; font: 600 12px/1.25 system-ui,sans-serif;
+}
+.lake-game[data-phase='reel'] :is(.lake-track,.lake-distance) { margin: 5px 0 10px; }
+.lake-strain .lake-action,
+.lake-game[data-phase='bite'] .lake-action {
+  background: #ff9a68;
+}
+.lake-game[data-phase='land'] .lake-hud {
+  text-align: center;
+}
+@media (max-height: 500px) {
+  .lake-hud {
+    left: auto;
+    right: 2%;
+    bottom: 8px;
+    transform: none;
+    width: 38%;
+    padding: 9px 12px;
+  }
+  .lake-game header {
+    top: 8px;
+    left: 3%;
+    right: 3%;
+  }
+}

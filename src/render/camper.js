@@ -14,6 +14,8 @@
 import * as THREE from 'three';
 import { SKINS, HAIR_COLORS, EYE_COLORS, outfitById, cleanLook } from '../core/camp.js';
 import { bakeStatic, unifyMaterials } from './bake.js';
+import { createAki, disposeAki } from './aki.js';
+import { createGolfer, disposeGolfer, getAvailablePoses as golferPoses, GOLFER_GRIP, GOLFER_SCALE, GOLFER_BALL } from './golfer.js';
 
 /** Where the hands meet in the address pose, in model units. */
 export const GRIP = { y: 0.43, z: 0.21 };
@@ -38,12 +40,18 @@ const tube = (rt, rb, h, seg = 12, open = false, start = 0, len = Math.PI * 2) =
 const P = (aL, aR, lL, lR, lean = 0, drop = 0) => [...aL, ...aR, ...lL, ...lR, lean, drop];
 const POSES = {
   idle:      P([0, -0.12, -0.18], [0, 0.12, -0.18], [0, 0], [0, 0]),
+  watch:     P([-0.25, -0.15, -0.45], [-0.9, 0.38, -1.7], [-0.12, 0.17], [0, 0], -0.06),
+  oops:      P([0.14, -0.08, -0.22], [0.18, 0.09, -0.18], [-0.15, 0.24], [-0.12, 0.2], 0.24, 0.015),
+  puttRead:  P([0, -.11, -.24], [-.08, .12, -.36], [-.06, .12], [0, .06], .09),
+  puttFist:  P([0, -.12, -.18], [-.35, .32, -1.95], [0, 0], [-.06, .12]),
   walk:      P([0, -0.1, -0.6], [0, 0.1, -0.6], [0, 0], [0, 0], 0.08),
   address:   P([-0.85, 0.38, -0.1], [-0.85, -0.38, -0.1], [-0.16, 0.3], [-0.16, 0.3], 0.38, 0.012),
   sit:       P([-0.45, -0.2, -0.5], [-0.45, 0.2, -0.5], [-1.5, 0.1], [-1.5, 0.1], -0.12, 0.4),
   warm:      P([-1.15, -0.05, -0.25], [-1.15, 0.05, -0.25], [-1.5, 0.1], [-1.5, 0.1], 0.14, 0.4),
   perch:     P([-0.55, -0.1, -0.7], [-0.55, 0.1, -0.7], [-1.5, 1.45], [-1.5, 1.45], 0.05),
   perchWarm: P([-1.2, -0.05, -0.2], [-1.2, 0.05, -0.2], [-1.5, 1.45], [-1.5, 1.45], 0.18),
+  pet:       P([-0.45, -0.22, -0.65], [-0.64, 0.24, -0.12], [-0.67, 1.32], [-0.70, 1.32], 0.58, 0.095),
+  treat:     P([-0.15, -0.2, -0.74], [-0.2, 0.24, -0.35], [-0.12, 0.22], [-0.16, 0.28], 0.09, 0.006),
   cheer:     P([0, -2.75, -0.15], [0, 2.75, -0.15], [0, 0], [0, 0], -0.06),
   peace:     P([0, -0.35, -0.9], [-1.9, 0.35, -1.5], [0, 0], [-0.1, 0.25], 0),
   wave:      P([0, -0.12, -0.2], [0, 2.55, -0.2], [0, 0], [0, 0]),
@@ -51,7 +59,7 @@ const POSES = {
 };
 
 // The face each pose wears, unless a passing mood says otherwise
-const POSE_FACE = { cheer: 'joy', hello: 'joy', wave: 'joy', peace: 'cheeky', address: 'focus', sit: 'calm', warm: 'calm', perch: 'calm', perchWarm: 'calm' };
+const POSE_FACE = { watch: 'focus', oops: 'oops', pet: 'joy', treat: 'joy', cheer: 'joy', hello: 'joy', wave: 'joy', peace: 'cheeky', address: 'focus', sit: 'calm', warm: 'calm', perch: 'calm', perchWarm: 'calm' };
 // Per mood: how open the eyes are (0 = shut in a happy arch), brow lift and
 // inner-end drop, and the mouth
 const FACES = {
@@ -65,17 +73,74 @@ const FACES = {
 
 const IDENTITY = new THREE.Quaternion();
 
+/** Place the shared radial shadow under the feet independently of the Creator pose. */
+export function updateCreatorContactShadow(shadow, caster, world, creator) {
+  const material = shadow.material;
+  if (!creator) {
+    if (material.userData.beforeCreator) {
+      Object.assign(material, material.userData.beforeCreator);
+      delete material.userData.beforeCreator;
+      shadow.scale.setScalar(1);
+    }
+    return;
+  }
+
+  material.userData.beforeCreator ??= {
+    opacity: material.opacity, polygonOffset: material.polygonOffset,
+    polygonOffsetFactor: material.polygonOffsetFactor, polygonOffsetUnits: material.polygonOffsetUnits,
+  };
+  const { x, y, z } = caster.position;
+  const ground = world.heightAt(x, z);
+  const lift = Math.max(0, y - ground);
+  shadow.visible = caster.visible;
+  shadow.position.set(x, ground + .015, z);
+  shadow.rotation.z = Math.atan2(world.heightAt(x + .15, z) - world.heightAt(x - .15, z), .3);
+  shadow.rotation.x = -Math.atan2(world.heightAt(x, z + .15) - world.heightAt(x, z - .15), .3);
+  shadow.scale.setScalar(1.15 + .25 * Math.min(lift, 1));
+  // The radial texture has .78 alpha at its center.
+  material.opacity = (.40 / .78) / (1 + 2 * lift);
+  material.polygonOffset = true;
+  material.polygonOffsetFactor = material.polygonOffsetUnits = -2;
+}
+
 export class Camper {
-  constructor(look) {
+  constructor(look, { renderer = null } = {}) {
+    this.renderer = renderer;
     this.group = new THREE.Group();
     this.group.rotation.order = 'YXZ'; // (yaw first: a tumble tips over in the camper's own frame)
     this.fallT = 0;     // seconds into a tumble (knockOver), 0 when on their feet
     this.wobbly = false; // The Wobbles card: they sway
     this.t = Math.random() * 10;
     this.cur = [...POSES.idle];
+    this.poseVelocity = new Float64Array(this.cur.length);
+    this.poseAge = 0;
     this.pose = 'idle';
     this.twist = 0;
     this.setLook(look);
+  }
+
+  getAvailablePoses() { return this.look.model === 'golfer' ? golferPoses() : Object.keys(POSES); }
+
+  get presentationScale() { return this.look.model === 'golfer' ? GOLFER_SCALE : null; }
+  get ballOffset() { const h = this.imported?.height || 1.68; return { x: GOLFER_BALL.x / h, z: GOLFER_BALL.z / h }; }
+
+  get grip() { return this.look.model === 'golfer' ? GOLFER_GRIP : GRIP; }
+
+  attachCrown(head, height, scale = 1) {
+    const crown = this.crown = new THREE.Group();
+    const gold = toon(0xffd23f);
+    crown.add(new THREE.Mesh(new THREE.CylinderGeometry(0.075, 0.07, 0.05, 10, 1, true), toon(0xffd23f, { side: THREE.DoubleSide })));
+    for (let i = 0; i < 5; i++) {
+      const spike = new THREE.Mesh(new THREE.ConeGeometry(0.02, 0.05, 4), gold);
+      const a = (i / 5) * Math.PI * 2;
+      spike.position.set(Math.cos(a) * 0.07, 0.05, Math.sin(a) * 0.07);
+      crown.add(spike);
+    }
+    crown.position.set(0, height, -0.01);
+    crown.rotation.z = 0.12;
+    crown.visible = !!this.crowned;
+    crown.scale.setScalar(scale);
+    head.add(crown);
   }
 
   setCrown(on) { this.crowned = !!on; if (this.crown) this.crown.visible = this.crowned; }
@@ -85,19 +150,83 @@ export class Camper {
     if (this.glow === night && !this.glowDirty) return;
     this.glow = night;
     this.glowDirty = false;
+    if (this.imported?.type === 'golfer') { this.imported.setNight(night); return; }
     // (shared materials: their colour is white and the glow takes each piece's vertex colour)
-    this.group.traverse((o) => { if (o.isMesh && o.material.isMeshToonMaterial) o.material.emissive.copy(o.material.color).multiplyScalar(night * 0.38); });
+    this.group.traverse((o) => {
+      if (!o.isMesh) return;
+      for (const m of Array.isArray(o.material) ? o.material : [o.material]) {
+      if (m.userData.aki || m.userData.golfer) {
+        m.emissive.copy(m.color);
+        if (m.userData.aki) m.emissive.multiply(new THREE.Color(1, 1 - night * 0.09, 1 - night * 0.20));
+        m.emissiveIntensity = m.userData.baseGlow + night * 0.38;
+      } else if (m.isMeshToonMaterial) m.emissive.copy(m.color).multiplyScalar(night * 0.38);
+      }
+    });
   }
 
   dispose() {
-    this.group.traverse((o) => { if (o.isMesh) { o.geometry.dispose(); if (!o.material.userData.shared) o.material.dispose(); } });
+    this.lookVersion = (this.lookVersion || 0) + 1;
+    const golfer = this.imported?.type === 'golfer';
+    if (golfer) disposeGolfer(this.imported);
+    this.imported = null;
+    this.group.traverse((o) => { if (o.isMesh) { if (!o.userData.sharedGeometry) o.geometry.dispose(); if (!golfer) for (const m of Array.isArray(o.material) ? o.material : [o.material]) if (!m.userData.shared) m.dispose(); } });
     this.group.clear();
   }
 
   setLook(look) {
     this.look = cleanLook(look);
+    if (this.look.model === 'golfer' && this.imported?.type === 'golfer') {
+      this.imported.applyLook(this.look);
+      return;
+    }
     this.dispose();
     this.glowDirty = true;
+    this.rig = null;
+    this.ready = Promise.resolve();
+    this.assetError = null;
+    if (this.look.model === 'golfer') {
+      const version = this.lookVersion;
+      this.ready = createGolfer({ renderer: this.renderer, look: this.look }).then((asset) => {
+        if (version !== this.lookVersion) { disposeGolfer(asset); return; }
+        this.imported = asset;
+        this.group.add(asset.scene);
+        this.faceParts = []; this.eyes = []; this.mouths = {}; this.glowDirty = true;
+        // Hair crest is 23.5 cm above the head joint in bind space.
+        this.attachCrown(asset.head, .252, .95);
+        this.update(0.016, this.pose);
+      }).catch((error) => {
+        if (version !== this.lookVersion) return;
+        this.assetError = error.message;
+        console.warn('Golfer could not load; using the built-in camper.', error);
+        this.buildClassic();
+      });
+      return;
+    }
+    if (this.look.model === 'aki') {
+      const version = this.lookVersion;
+      this.ready = createAki(this.look).then((asset) => {
+        if (version !== this.lookVersion) { disposeAki(asset); return; }
+        this.imported = asset;
+        this.group.add(asset.scene);
+        for (const key of ['rig', 'upper', 'head', 'armRig', 'arms', 'legs']) this[key] = asset[key];
+        this.drapes = []; this.splay = 0.025;
+        this.faceParts = []; this.eyes = []; this.mouths = {};
+        this.attachCrown(asset.head, 0.14, 0.72);
+        this.glowDirty = true;
+        this.blinkT = 3; this.blink = 0;
+        this.update(0, this.pose);
+      }).catch((error) => {
+        if (version !== this.lookVersion) return;
+        this.assetError = error.message;
+        console.warn('Aki could not load; using the built-in camper.', error);
+        this.buildClassic();
+      });
+      return;
+    }
+    this.buildClassic();
+  }
+
+  buildClassic() {
     const { body, hair, hairColor, skin, eyes } = this.look;
     const fit = outfitById(this.look.outfit);
     const girl = body === 'girl';
@@ -140,13 +269,28 @@ export class Camper {
       add(knee, tube(0.036, 0.03, 0.19, 10), legMat, 0, -0.095, 0);
       if (!pants && fit.legs == null) add(knee, tube(0.034, 0.033, 0.05, 10), sole, 0, -0.165, 0); // socks
       // Sneaker: a rounded upper on a thick, rounded sole, a pale toe cap and a lace strip
+      const shoeStart = knee.children.length;
       add(knee, ball(1, 12, 8), shoeMat, 0, -0.198, 0.02, 0.039, 0.033, 0.066);
       add(knee, tube(0.5, 0.5, 1, 14), sole, 0, -0.222, 0.022, 0.07, 0.016, 0.126);
       add(knee, ball(0.021, 10, 6), sole, 0, -0.209, 0.064, 1, 0.7, 0.8); // toe cap
       add(knee, new THREE.BoxGeometry(0.018, 0.006, 0.04), sole, 0, -0.17, 0.034).rotation.x = 0.5; // laces
       hip.add(knee);
       rig.add(hip);
-      return { hip, knee };
+      // Only the sagittal outline matters for a shoe rotating about the knee.
+      const profile = new Map();
+      for (const piece of knee.children.slice(shoeStart)) {
+        piece.updateMatrix();
+        const points = piece.geometry.attributes.position;
+        for (let i = 0; i < points.count; i++) {
+          const v = new THREE.Vector3().fromBufferAttribute(points, i).applyMatrix4(piece.matrix);
+          const key = v.y.toFixed(6);
+          const row = profile.get(key) || { y: v.y, front: -Infinity, back: Infinity };
+          row.front = Math.max(row.front, v.z);
+          row.back = Math.min(row.back, v.z);
+          profile.set(key, row);
+        }
+      }
+      return { hip, knee, soleProfile: [...profile.values()] };
     });
 
     // ---- Upper body: leans from the hips -------------------------------------------
@@ -215,15 +359,21 @@ export class Camper {
     if (fit.scarf) {
       const scarf = toon(fit.scarf);
       add(upper, new THREE.TorusGeometry(0.056, 0.034, 8, 14), scarf, 0, Y(0.725), 0.004).rotation.x = Math.PI / 2;
-      add(upper, new THREE.BoxGeometry(0.048, 0.13, 0.024), scarf, 0.04, Y(0.65), 0.088).rotation.z = -0.15;
+      add(upper, tube(0.025, 0.03, 0.13, 8), scarf, 0.04, Y(0.65), 0.088, 1, 1, 0.42).rotation.z = -0.15;
     }
     if (fit.pack) {
       const pack = toon(fit.pack);
-      add(upper, new THREE.BoxGeometry(0.14, 0.18, 0.075), pack, 0, Y(0.59), -0.135);
-      add(upper, new THREE.BoxGeometry(0.1, 0.07, 0.03), toon(new THREE.Color(fit.pack).multiplyScalar(0.8)), 0, Y(0.56), -0.18);
+      const back = -rAt(0.59) - 0.027;
+      add(upper, new THREE.BoxGeometry(0.14, 0.18, 0.075), pack, 0, Y(0.59), back);
+      add(upper, new THREE.BoxGeometry(0.1, 0.07, 0.03), toon(new THREE.Color(fit.pack).multiplyScalar(0.8)), 0, Y(0.56), back - 0.045);
       for (const side of [-1, 1]) {
         const x = side * 0.045, r = Math.sqrt(Math.max(0, rAt(0.6) ** 2 - x * x));
-        add(upper, new THREE.BoxGeometry(0.02, 0.21, 0.01), pack, x, Y(0.6), r + 0.008).rotation.x = -Math.atan2(rBot - rTop, height);
+        const strap = new THREE.CatmullRomCurve3([
+          new THREE.Vector3(x, Y(0.53), r + 0.01), new THREE.Vector3(x, Y(0.66), r),
+          new THREE.Vector3(x, Y(0.707), 0.042), new THREE.Vector3(x, Y(0.709), -0.028),
+          new THREE.Vector3(x, Y(0.665), back + 0.01),
+        ]);
+        add(upper, new THREE.TubeGeometry(strap, 14, 0.009, 6, false), pack);
       }
     }
 
@@ -248,10 +398,10 @@ export class Camper {
       elbow.position.y = -0.13;
       add(elbow, ball(puff * 0.92, 8, 6), sleeve);
       add(elbow, tube(puff * 0.92, puff * 0.8, 0.11, 10), sleeve, 0, -0.055, 0);
-      add(elbow, tube(puff * 0.82, puff * 0.82, 0.02, 10), open ? seam : trim, 0, -0.105, 0); // cuff
+      add(elbow, tube(puff * 0.86, puff * 0.79, 0.02, 10), open ? seam : trim, 0, -0.105, 0); // cuff
       // A mitten of a hand with a thumb
       add(elbow, ball(0.028, 12, 8), skinMat, 0, -0.134, 0, 0.85, 1.15, 0.7);
-      add(elbow, ball(0.011, 8, 6), skinMat, 0, -0.122, 0.019, 1, 1.4, 1);
+      add(elbow, ball(0.011, 8, 6), skinMat, -side * 0.009, -0.123, 0.016, 1, 1.4, 1).rotation.z = -side * 0.3;
       shoulder.add(elbow);
       armRig.add(shoulder);
       return { shoulder, elbow };
@@ -343,15 +493,30 @@ export class Camper {
 
     // Extras
     const extra = this.look.extra;
-    if (extra === 'glasses') {
-      const frame = flat(fit.trim === 0xffffff ? 0x5a3a2a : 0x5a3a2a);
+    if (extra === 'glasses' || extra === 'sunglasses') {
+      const frame = flat(extra === 'sunglasses' ? 0x272b40 : 0x5a3a2a);
       for (const side of [-1, 1]) {
         const ring = add(head, new THREE.TorusGeometry(0.03, 0.0045, 6, 20), frame, side * 0.046, -0.006, 0.124);
+        if (extra === 'sunglasses') add(head, ball(0.03), dark, side * 0.046, -0.006, 0.124, 1, 0.86, 0.14).rotation.y = side * 0.4;
         ring.rotation.y = side * 0.4;
         ring.scale.y = 0.86;
-        add(head, new THREE.BoxGeometry(0.004, 0.004, 0.09), frame, side * 0.112, 0.004, 0.06).rotation.y = side * 0.25;
+        const rim = new THREE.Vector3(side * 0.074, -0.006, 0.112);
+        const ear = new THREE.Vector3(side * 0.126, -0.004, 0);
+        const temple = add(head, new THREE.CylinderGeometry(0.0026, 0.0026, rim.distanceTo(ear), 6), frame);
+        temple.position.lerpVectors(rim, ear, 0.5);
+        temple.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), ear.sub(rim).normalize());
       }
       add(head, new THREE.BoxGeometry(0.03, 0.004, 0.004), frame, 0, 0.002, 0.128);
+    } else if (extra === 'flower') {
+      const petal = toon(0xffb9ca);
+      for (let i = 0; i < 5; i++) {
+        const a = i * Math.PI * 2 / 5;
+        add(head, ball(0.013, 8, 6), petal, 0.11 + Math.sin(a) * 0.018, 0.072 + Math.cos(a) * 0.018, 0.092, 1, 1.1, 0.48);
+      }
+      add(head, ball(0.011, 8, 6), toon(0xffcf68), 0.11, 0.072, 0.1);
+    } else if (extra === 'visor') {
+      add(head, tube(0.145, 0.15, 0.023, 24, true), jacket, 0, 0.061, -0.006).rotation.x = -0.14;
+      add(head, ball(1), trim, 0, 0.065, 0.13, 0.12, 0.009, 0.085).rotation.x = 0.12;
     } else if (extra === 'freckles') {
       const dot = flat(0xb5703f);
       for (const side of [-1, 1]) for (const [dx, dy] of [[0.07, -0.03], [0.085, -0.04], [0.064, -0.045], [0.08, -0.025]]) {
@@ -366,7 +531,7 @@ export class Camper {
     }
 
     // ---- Hair: a cap, a fringe, side locks, then the style ---------------------------
-    const hat = fit.hat;
+    const hat = extra === 'visor' ? 'none' : fit.hat;
     const hatted = hat !== 'none' && hat !== 'bandana';
     const short = ['short', 'spiky', 'messy', 'parted', 'curly', 'buzz'].includes(hair);
     // Points on the scalp: elevation (0 = level with the eyes, up is +), angle round
@@ -383,10 +548,11 @@ export class Camper {
     if (!hatted) {
       const shell = add(head, new THREE.SphereGeometry(capR, 22, 14, 0, Math.PI * 2, 0, Math.PI * (close ? 0.56 : 0.6)), hairMat, 0, capY, capZ, 1.04, 1, 1);
       shell.rotation.x = close ? -0.62 : -0.52;
-      // The lower back of the head is the same sphere (same centre, same
-      // radius), so the two surfaces coincide and there is no step where
-      // the cap ends (it used to show as a line across the back)
-      if (hair !== 'curly') add(head, new THREE.SphereGeometry(capR, 22, 10, Math.PI, Math.PI, Math.PI * 0.42, Math.PI * 0.4), hairMat, 0, capY, capZ, 1.04, 1, 1);
+      if (hair !== 'curly') {
+        const seam = Math.PI * (close ? 0.56 : 0.6);
+        const nape = add(head, new THREE.SphereGeometry(capR, 11, 8, Math.PI, Math.PI, seam, Math.PI * 0.87 - seam), hairMat, 0, capY, capZ, 1.04, 1, 1);
+        nape.rotation.x = shell.rotation.x;
+      }
     } else if (hair !== 'curly') {
       add(head, ball(R + 0.012, 16, 12), hairMat, 0, -0.016, -0.034, 1.05, 0.9, 0.95); // the back of the head under a hat
     }
@@ -508,19 +674,7 @@ export class Camper {
     }
 
     // ---- A crown, for whoever won the last hole's contest (hidden until then) -------
-    const crown = this.crown = new THREE.Group();
-    const gold = toon(0xffd23f);
-    crown.add(new THREE.Mesh(new THREE.CylinderGeometry(0.075, 0.07, 0.05, 10, 1, true), toon(0xffd23f, { side: THREE.DoubleSide })));
-    for (let i = 0; i < 5; i++) {
-      const spike = new THREE.Mesh(new THREE.ConeGeometry(0.02, 0.05, 4), gold);
-      const a = (i / 5) * Math.PI * 2;
-      spike.position.set(Math.cos(a) * 0.07, 0.05, Math.sin(a) * 0.07);
-      crown.add(spike);
-    }
-    crown.position.set(0, hat === 'none' || hat === 'bandana' ? 0.17 : 0.2, -0.01);
-    crown.rotation.z = 0.12;
-    crown.visible = !!this.crowned;
-    head.add(crown);
+    this.attachCrown(head, hat === 'none' || hat === 'bandana' ? 0.17 : 0.2);
 
     // ---- Hats ---------------------------------------------------------------------------
     const hatMat = toon(fit.hatColor ?? fit.trim);
@@ -566,12 +720,35 @@ export class Camper {
    * @param {object} [o]
    * @param {number} [o.twist] address: how far through the swing (-1 back .. +1 through)
    */
-  update(dt, pose = 'idle', { twist = 0, arms = null } = {}) {
+  update(dt, pose = 'idle', { twist = 0, arms = null, gazeYaw = 0, gazePitch = 0, engagement = 0 } = {}) {
+    const gazeEase = pose === 'address' ? 1 : 1 - Math.exp(-16 * dt);
+    this.gazeYaw = THREE.MathUtils.lerp(this.gazeYaw || 0, gazeYaw, gazeEase);
+    this.gazePitch = THREE.MathUtils.lerp(this.gazePitch || 0, gazePitch, gazeEase);
     this.t += dt;
+    this.poseAge = pose === this.pose ? this.poseAge + dt : 0;
     this.pose = pose;
+    if (this.imported?.type === 'golfer') {
+      if (this.mood) { this.mood.t -= dt; if (this.mood.t <= 0) this.mood = null; }
+      this.imported.update(dt, pose, { twist, arms, mood: this.mood?.name,
+        gazeYaw: this.gazeYaw, gazePitch: this.gazePitch, engagement });
+      if (pose === 'address' && arms) {
+        const club = this.imported.club;
+        if (club.active) arms.attachAuthored(club.grip, club.head, club.side, this.imported.environment);
+        else arms.hide();
+      }
+      (this.shoulderWorld ||= new THREE.Vector3()).copy(this.imported.shoulder);
+      this.tumble(dt);return;
+    }
+    if (!this.rig) return;
     const want = POSES[pose] || POSES.idle;
-    const k = Math.min(1, dt * 12);
-    for (let i = 0; i < want.length; i++) this.cur[i] += (want[i] - this.cur[i]) * k;
+    // Exact critically damped spring preserves velocity when a gesture is interrupted.
+    const decay = Math.exp(-20 * dt);
+    for (let i = 0; i < want.length; i++) {
+      const offset = this.cur[i] - want[i];
+      const impulse = this.poseVelocity[i] + 20 * offset;
+      this.cur[i] = want[i] + (offset + impulse * dt) * decay;
+      this.poseVelocity[i] = (this.poseVelocity[i] - 20 * impulse * dt) * decay;
+    }
     this.twist += (twist - this.twist) * Math.min(1, dt * 18);
     const t = this.t;
     let [alx, alz, ale, arx, arz, are, llh, llk, lrh, lrk, lean, drop] = this.cur;
@@ -583,6 +760,14 @@ export class Camper {
       llk += Math.max(0, -s) * 1.1; lrk += Math.max(0, s) * 1.1;
       alx -= s * 0.6; arx += s * 0.6;
       bob = Math.abs(Math.cos(t * 12)) * 0.022;
+    } else if (pose === 'pet') {
+      const pat = Math.sin(this.poseAge * 6);
+      arx += pat * 0.14;
+      are -= pat * 0.10;
+    } else if (pose === 'treat') {
+      const toss = Math.sin(this.poseAge * 4);
+      arx += toss * (toss > 0 ? 0.46 : 1.05);
+      are += toss * 0.26;
     } else if (pose === 'cheer') {
       bob = Math.abs(Math.sin(t * 7)) * 0.06;
       alz -= Math.sin(t * 14) * 0.15; arz += Math.sin(t * 14) * 0.15;
@@ -610,11 +795,34 @@ export class Camper {
     this.legs[0].hip.rotation.x = llh; this.legs[0].knee.rotation.x = llk;
     this.legs[1].hip.rotation.x = lrh; this.legs[1].knee.rotation.x = lrk;
     this.rig.position.y = bob - drop;
+    if (!this.imported) {
+      for (const leg of this.legs) leg.hip.position.y = HIP;
+      if (['walk', 'sit', 'warm', 'pet', 'address'].includes(pose)) {
+        const soles = this.legs.map(({ hip, knee, soleProfile }) => {
+          const angle = hip.rotation.x + knee.rotation.x, c = Math.cos(angle), s = Math.sin(angle);
+          let bottom = Infinity;
+          for (const row of soleProfile) bottom = Math.min(bottom, c * row.y - s * (s >= 0 ? row.front : row.back));
+          return HIP - KNEE * Math.cos(hip.rotation.x) + bottom + this.rig.position.y;
+        });
+        if (pose === 'address' || pose === 'pet') {
+          // Preserve the height of the grip or patting hand while planting both feet.
+          this.legs.forEach((leg, i) => { leg.hip.position.y -= soles[i]; });
+        } else {
+          this.rig.position.y -= Math.min(...soles);
+        }
+      }
+    }
     // The swing turns the shoulders; the head stays on the ball until it has gone
     const addr = pose === 'address';
     // (the arms carry most of the swing now; the shoulders turn a little)
+    const idle = pose === 'idle';
+    this.rig.position.x = idle ? Math.sin(t * 1.1) * 0.004 : 0;
+    if (!this.imported) this.upper.position.y = HIP + (idle ? Math.sin(t * 2.4) * 0.003 : 0);
+    const glance = idle ? Math.max(0, Math.sin(t * 0.76)) ** 5 * Math.sin(t * 0.4) * 0.19 : 0;
     this.upper.rotation.set(lean, addr ? -this.twist * 0.3 : 0, 0);
-    this.head.rotation.set(addr ? 0.15 : 0, addr ? this.twist * 0.3 : 0, tilt);
+    this.head.rotation.set(addr ? 0.15 : pose === 'oops' ? 0.32 : pose === 'watch' ? -0.12 : 0, addr ? this.twist * 0.3 : pose === 'watch' ? 0.48 : glance, tilt);
+    this.head.rotation.y += this.gazeYaw;
+    this.head.rotation.x += this.gazePitch;
     // The swing: arms turned as a piece about the club's swing axis (given in
     // world space by the club), so the hands stay on the grip all the way round
     this.shoulderWorld ||= new THREE.Vector3();
@@ -628,6 +836,7 @@ export class Camper {
     }
     this.armRig.getWorldPosition(this.shoulderWorld);
     this.face(dt, pose);
+    this.imported?.animateEarsAndTail(t, pose, dt);
     this.tumble(dt);
   }
 
@@ -652,6 +861,8 @@ export class Camper {
 
   /** The tumble and the wobble, laid over whatever pose they are in. */
   tumble(dt) {
+    const lean = this.pose === 'puttRead' ? -.075 : 0;
+    this.rollLean = this.pose === 'address' ? 0 : THREE.MathUtils.lerp(this.rollLean || 0, lean, 1 - Math.exp(-6 * dt));
     let tip = 0;
     if (this.fallT > 0) {
       this.fallT += dt;
@@ -665,16 +876,25 @@ export class Camper {
     }
     this.group.rotation.x = -tip;
     this.group.rotation.z = this.wobbly && !tip ? Math.sin(this.t * 4.2) * 0.12 + Math.sin(this.t * 7.3) * 0.04 : 0;
+    this.group.rotation.z += this.rollLean;
   }
 
   /** A passing feeling for a few seconds: joy | oops | focus | calm | cheeky */
   feel(name, seconds = 1.5) { if (FACES[name]) this.mood = { name, t: seconds }; }
 
   face(dt, pose) {
-    if (!this.eyes || this.far) return;
     if (this.mood) { this.mood.t -= dt; if (this.mood.t <= 0) this.mood = null; }
     const name = this.mood?.name || POSE_FACE[pose] || 'neutral';
     const f = FACES[name];
+    if (this.imported) {
+      this.blinkT -= dt;
+      if (this.blinkT <= 0) { this.blink = 0.13; this.blinkT = 2.5 + Math.random() * 3; }
+      this.blink = Math.max(0, this.blink - dt);
+      const openness = this.blink > 0 ? 0.035 : Math.max(0.09, f.open);
+      for (const eye of this.imported.eyes) eye.scale.y = openness;
+      return;
+    }
+    if (!this.eyes || this.far) return;
     // A blink every few seconds
     this.blinkT -= dt;
     if (this.blinkT <= 0) { this.blink = 0.14; this.blinkT = 2.2 + Math.random() * 3.6; }

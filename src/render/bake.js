@@ -41,6 +41,7 @@ function sharedFor(m) {
       // Glow after dark in each piece's own colour: emissive x vertex colour
       // Each piece glows by its own amount too (aGlow): skin less than clothes,
       // or a cream hoodie and pale skin glow alike after dark and read as one
+      mat.customProgramCacheKey = () => 'shared-glow-v1';
       mat.onBeforeCompile = (shader) => {
         shader.vertexShader = shader.vertexShader
           .replace('#include <common>', '#include <common>\nattribute float aGlow;\nvarying float vGlow;')

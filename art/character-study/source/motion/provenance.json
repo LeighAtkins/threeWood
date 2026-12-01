@@ -1,0 +1,12 @@
+{
+  "capture": "CMU 07_01 (walk)",
+  "source": "https://mocap.cs.cmu.edu/",
+  "download_url": "https://raw.githubusercontent.com/una-dinosauria/cmu-mocap/master/data/007/07_01.bvh",
+  "bvh_conversion": "Bruce Hahne / cgspeed",
+  "credit": "The data used in this project was obtained from mocap.cs.cmu.edu. The database was created with funding from NSF EIA-0196217.",
+  "usage_terms": "See READMEFIRST.txt; unrestricted research and commercial use.",
+  "sha256": {
+    "07_01.bvh": "f8d82ea6ed1aab0cb7d9ee680f476b65471e2322e1da84add8a8527a2cb0b9a2",
+    "READMEFIRST.txt": "8e6fe2e640b3728ef2e43e722cb5ae9cdf0010028c0517c4226ed165f9037930"
+  }
+}

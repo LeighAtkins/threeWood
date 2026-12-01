@@ -1,0 +1,9 @@
+{
+  "name": "Aki",
+  "version": 1,
+  "triangles": 52782,
+  "authoring": "Blender 5 / scripts/art/build_aki.py",
+  "rig": "ThreeWood rigid joint hierarchy",
+  "height": 1.075,
+  "license": "Original ThreeWood character; no third-party model assets"
+}

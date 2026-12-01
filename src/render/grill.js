@@ -11,6 +11,7 @@
  */
 
 import * as THREE from 'three';
+import { fitsCampsite } from './campsite.js';
 
 // Doneness of a flank, 0 = raw. The bars in the HUD use the same numbers.
 export const COOK = {
@@ -258,19 +259,42 @@ export class Grill {
   static place(world, placed = []) {
     const { cup, tee } = world;
     const away = Math.atan2(cup.z - tee.z, cup.x - tee.x);
-    let best = null;
+    // The entire summary orbit (up to 5.2 m) encloses the tent and seat.
+    const radius = 5.5;
+    const hard = (world.trees ?? []).map(t => ({ ...t, radius: t.cr || t.r || 1.2 }));
+    const minor = [];
+    for (const p of placed) {
+      const obstacle = { ...p, radius: (p.r || 1.2) * (p.scale || 1.8) };
+      (p.type === 'prop' && world.clearCampArea ? minor : hard).push(obstacle);
+    }
+    let best = null, fewest = Infinity;
+    function consider(x, z) {
+      const overlaps = p => Math.hypot(p.x - x, p.z - z) <= radius + p.radius;
+      if (hard.some(overlaps) || !fitsCampsite(world, x, z)) return false;
+      const count = minor.filter(overlaps).length;
+      if (count < fewest) { best = { x, z }; fewest = count; }
+      return count === 0;
+    }
+    function pitch() {
+      if (best) world.clearCampArea?.(best.x, best.z, radius);
+      return best;
+    }
     for (const r of [9, 12, 15, 7, 18]) {
-      for (const off of [1.2, -1.2, 0.6, -0.6, 2.2, -2.2, 0, 3.14]) {
+      for (const off of [1.2, -1.2, .6, -.6, 2.2, -2.2, 0, Math.PI]) {
         const x = cup.x + Math.cos(away + off) * r, z = cup.z + Math.sin(away + off) * r;
-        const surface = world.surfaceAt(x, z);
-        if (surface === 'water' || surface === 'green' || surface === 'bunker') continue;
-        if (placed.some((p) => Math.hypot(p.x - x, p.z - z) < (p.r || 1) + 2.5)) continue;
-        const slope = Math.abs(world.heightAt(x + 1, z) - world.heightAt(x - 1, z)) + Math.abs(world.heightAt(x, z + 1) - world.heightAt(x, z - 1));
-        if (!best || slope < best.slope) best = { x, z, slope };
-        if (slope < 0.12) return { x, z };
+        if (consider(x, z)) return pitch();
       }
     }
-    return best || { x: cup.x + 8, z: cup.z };
+    // Cross the moat toward the tee, checking both banks of the approach.
+    const length = Math.hypot(cup.x - tee.x, cup.z - tee.z);
+    const dx = Math.cos(away), dz = Math.sin(away);
+    for (let back = 0; back <= length + 12; back += 3) {
+      for (const side of [0, 4, -4, 8, -8, 14, -14, 22, -22, 32, -32]) {
+        const x = cup.x - back * dx - side * dz, z = cup.z - back * dz + side * dx;
+        if (consider(x, z)) return pitch();
+      }
+    }
+    return pitch();
   }
 
   /**

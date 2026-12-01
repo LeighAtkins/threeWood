@@ -50,6 +50,7 @@ class Stream {
     g.setAttribute('position', new THREE.Float32BufferAttribute(this.pos, 3));
     g.setAttribute('normal', new THREE.Float32BufferAttribute(this.nor, 3));
     g.setAttribute('color', new THREE.Float32BufferAttribute(this.col, 3));
+    if (this.flex) g.setAttribute('aFlex', new THREE.Float32BufferAttribute(this.flex, 1));
     g.computeBoundingSphere();
     return g;
   }
@@ -102,6 +103,7 @@ class Builder {
       // Unlit parts get a little per-face variation, or they read as stickers
       const face = shade * (o.glow ? 0.82 + rnd() * 0.3 : 1);
       for (const k of order) {
+        if (out.flex) out.flex.push(Math.min(2.5, Math.max(0, _v[k].y - this.baseM.elements[13]) * this.flexibility));
         out.pos.push(_v[k].x, _v[k].y, _v[k].z);
         out.nor.push(_n.x, _n.y, _n.z);
         const c = top && fr[k] >= topAt ? top : base;
@@ -161,27 +163,61 @@ class Builder {
 //   scrub  trunk to 1.2, canopy ball r 1.9 at 2.3
 
 function pineTiers(b, biome, snowy) {
-  b.fr(biome.trunk, 0.34, 0.22, 2.4);
-  const green = pick(biome.canopy), tiers = chance(0.3) ? 4 : 3;
-  for (let i = 0; i < tiers; i++) {
-    const k = i / (tiers - 1), r = 2.5 - k * 1.15, y = 1.8 + k * 4.2, h = 3.6 - k * 0.5;
-    const o = { y, seg: 7, shade: R(0.9, 1.08), spin: R(0, 1), under: 0.7 };
-    b.fr(green, r, 0, h, snowy ? { ...o, top: 0xf6fbff, topAt: R(0.22, 0.42) } : o);
+  const height = R(7.5,9.1), skirt = R(1.6,2.65), width = R(1.85,2.5);
+  const green = pick(biome.canopy), lean = R(-.32,.32);
+  b.fr(biome.trunk,.32,.11,height*.68);
+  const tiers = Math.floor(R(4,6));
+  for (let i=0;i<tiers;i++) {
+    const t = i/(tiers-1), y = skirt + (height-skirt)*t*.79;
+    const radius = width*(1-.72*t), lift = i===tiers-1 ? height-y : radius*1.06;
+    const spin = R(0,TAU), tips = [], faces = [];
+    for (let k=0;k<12;k++) {
+      const a = spin+k*TAU/12, reach = radius*(k%2 ? R(.61,.77) : R(.88,1.1));
+      tips.push([Math.cos(a)*reach, (k%2 ? .08 : R(-.25,-.05))*radius, Math.sin(a)*reach]);
+    }
+    for (let k=0;k<12;k++) {
+      const next = tips[(k+1)%12];
+      faces.push(0,lift,0,...tips[k],...next, 0,.05,0,...next,...tips[k]);
+    }
+    b.emit(faces,0,lift*.24,0,-radius*.25,lift,green,{
+      x:lean*t,y,z:0,shade:.88+.14*t,under:.76,top:snowy ? 0xe7f1f2 : undefined,topAt:.4 });
   }
+}
+
+// An uneven skirt and offset shoulder give each leaf mass a scalloped outline.
+function broadleafCrown(b, leaf, x, y, z, width, height, shade) {
+  const lower = [], shoulder = [], faces = [];
+  const spin = R(0, TAU), drift = R(-.22, .22);
+  for (let i = 0; i < 8; i++) {
+    const a = spin + i * TAU / 8, r = width * R(.84, 1.1);
+    lower.push([Math.cos(a)*r, height*R(-.43,-.12), Math.sin(a)*r]);
+    shoulder.push([Math.cos(a+.23)*r*.76 + width*drift, height*R(.22,.54), Math.sin(a+.23)*r*.76]);
+  }
+  const top = [width*drift, height*.75, width*.09], base = [0,-height*.71,0];
+  for (let i = 0; i < 8; i++) {
+    const j = (i+1)%8;
+    faces.push(...base,...lower[j],...lower[i], ...lower[i],...lower[j],...shoulder[i],
+      ...shoulder[i],...lower[j],...shoulder[j], ...shoulder[i],...shoulder[j],...top);
+  }
+  b.emit(faces,0,0,0,base[1],top[1],leaf,{ x,y,z,shade,under:.74 });
 }
 
 const TREES = {
   round(b, biome) {
-    b.fr(biome.trunk, 0.4, 0.26, 3.8);
-    const leaf = pick(biome.canopy);
-    b.bl(leaf, 2.8, { y: 5.7, sy: 1.1, ry: R(0, 3), under: 0.72 });
-    for (let i = 0, n = 2 + Math.floor(R(0, 2.5)); i < n; i++) {
-      const a = R(0, TAU), d = R(1.3, 1.9);
-      b.bl(chance(0.3) ? pick(biome.canopy) : leaf, R(1.4, 2.0),
-        { x: Math.cos(a) * d, y: R(4.4, 6.4), z: Math.sin(a) * d, ry: R(0, 3), shade: R(0.88, 1.1), under: 0.72 });
+    const leaf = pick(biome.canopy), broad = R(.8,1.15);
+    const fork = R(1.65,2.65), lean = R(-.14,.14);
+    b.fr(biome.trunk,.46,.24,fork+.12,{rz:lean,seg:7});
+    const rootX = -Math.sin(lean)*fork;
+    const spread = R(.85,1.25), phase = R(0,TAU);
+    for (let i = 0; i < 3; i++) {
+      const a = phase + i*TAU/3 + R(-.25,.25);
+      const reach = R(.95,1.6)*spread, rise = R(1.7,2.7);
+      const x = rootX + Math.cos(a)*reach, z = Math.sin(a)*reach;
+      b.fr(biome.trunk,.22,.095,Math.hypot(rise,reach),{
+        x:rootX,y:fork-.09,ry:-a,rz:-Math.atan2(reach,rise),seg:5 });
+      broadleafCrown(b,leaf,x,fork+rise+.72,z,R(1.45,1.95)*broad,R(1.65,2.35),R(.85,1.02));
     }
-    // A low branch fork showing under the crown
-    b.fr(biome.trunk, 0.16, 0.08, 1.6, { y: 2.9, ry: R(0, TAU), rz: 0.7, seg: 5 });
+    broadleafCrown(b,leaf,rootX+.26,R(5.8,6.4),-.23,1.94*broad,R(2.05,2.75),1.05);
   },
   pine(b, biome) { pineTiers(b, biome, false); },
   snowPine(b, biome) { pineTiers(b, biome, true); },
@@ -202,8 +238,17 @@ const TREES = {
     }
     const leaf = pick(biome.canopy), fronds = 7 + Math.floor(R(0, 3));
     for (let i = 0; i < fronds; i++) {
-      b.fr(leaf, 0.55, 0, R(3.0, 3.9), { x, y, z, ry: (i / fronds) * TAU + R(-0.2, 0.2), rz: -R(1.25, 1.95), sz: 0.3, seg: 4, shade: R(0.85, 1.12) });
+      const length = R(2.7, 3.75), sweep = R(-.45,.45);
+      const tip = [length,-R(.7,1.55),sweep];
+      const root = [0,0,0], ridge = [length*.43,.42,sweep*.25];
+      const left = [length*.48,.19,-.40], right = [length*.48,.19,.40];
+      const blade = [...root,...ridge,...left, ...root,...right,...ridge,
+        ...ridge,...tip,...left, ...ridge,...right,...tip,
+        ...root,...left,...tip, ...root,...tip,...right];
+      b.emit(blade,length*.43,.15,0,tip[1],.42,leaf,
+        { x,y,z,ry:i/fronds*TAU+R(-.16,.16),top:biome.canopy[1],topAt:.93,under:.67 });
     }
+    for (let i=0; i<3; i++) b.bl(0x986943,.24,{x:x+.23*Math.cos(i*2.1),y:y-.23,z:z+.23*Math.sin(i*2.1)});
     for (let i = 0; i < 3; i++) b.bl(0x6a4a2a, 0.3, { x: x + R(-0.35, 0.35), y: y - 0.3, z: z + R(-0.35, 0.35) });
   },
   cactus(b, biome) {
@@ -450,7 +495,16 @@ const FEATURES = {
     b.fr(0xd8d4cc, 1.3, 1.3, 7.5, { x: 6.6, seg: 8 }).fr(0x8a8a90, 1.4, 0.2, 1.3, { x: 6.6, y: 7.5, seg: 8 });
   },
   beachHut(b) {
-    house(b, { w: 3.2, d: 3.4, h: 2.8, lift: R(0.5, 1.2), wall: pick([0xff7a6a, 0x4ac8d8, 0xffd84a, 0x8ad86a, 0xf4f0e4]), roof: 0xfaf6ee, roofH: 1.4, lit: false, eave: 0.3 });
+    const deck = R(.55, .9);
+    house(b, { w: 3.4, d: 3.3, h: 2.5, lift: deck, wall: 0xf4d8a4,
+      roof: pick([0xe8755d,0xd26b49,0xd98658]), roofH: 1.1, lit: false, eave: .5 });
+    b.bx(0x956542,4,.19,1.45,{y:deck-.17,z:2.08});
+    for (const x of [-1.48,1.48]) {
+      b.fr(0x805b42,.075,.07,2.2,{x,y:deck,z:2.58,seg:6});
+      b.bx(0x357f80,.6,.85,.06,{x:x*.76,y:deck+.95,z:1.68});
+    }
+    b.bx(0x69b5a1,3.75,.12,1.18,{y:deck+2.2,z:2.13,rx:.1});
+    b.bx(0xab845f,1.35,.15,.5,{y:deck*.48,z:2.99});
   },
   teaHouse(b) {
     b.bx(0x5a4030, 7.4, 0.5, 6.4);
@@ -639,6 +693,34 @@ function giantShroom(b, cap, h, x = 0, z = 0) {
   for (let i = 0; i < 6; i++) { const a = R(0, TAU), d = h * R(0.1, 0.3); b.bl(0xfffbee, h * 0.06, { x: x + Math.cos(a) * d, y: h * (1.0 - (d / h) * 0.5), z: z + Math.sin(a) * d, sy: 0.4 }); }
 }
 
+// A broken ridgeline with a saddle and two spurs. Cross sections share
+// vertices between adjacent slopes so gaps never open against the sky.
+function ridgeline(b, width, height, color, options = {}) {
+  const crest = [0.04, R(.24, .39), R(.55, .74), R(.42, .58), R(.86, 1), R(.62, .84), R(.27, .42), .04];
+  const sections = crest.map((level, i) => {
+    const x = width * (2 * i / (crest.length - 1) - 1);
+    const spine = R(-.09, .09) * width;
+    const flank = width * (.12 + .43 * Math.sin(Math.PI * i / (crest.length - 1)));
+    const y = height * level;
+    return [[x, 0, spine - flank], [x, y * R(.28, .53), spine - flank * .51],
+      [x, y, spine], [x, y * R(.3, .49), spine + flank * .56], [x, 0, spine + flank]];
+  });
+  const faces = [];
+  for (let i = 1; i < sections.length; i++) {
+    const left = sections[i - 1], right = sections[i];
+    for (let flank = 0; flank < 4; flank++) {
+      faces.push(...left[flank], ...right[flank], ...right[flank + 1],
+        ...left[flank], ...right[flank + 1], ...left[flank + 1]);
+    }
+  }
+  b.emit(faces, 0, 0, 0, 0, height, color, options);
+  if (options.lava) {
+    const crown = sections[4][2], gully = sections[4][3];
+    const seam = [crown[0] - width * .015, crown[1] + .2, crown[2]];
+    b.emit([...crown, ...seam, gully[0], gully[1] + .3, gully[2]], 0, 0, 0, 0, height, options.top, { glow: true });
+  }
+}
+
 const LANDMARKS = {
   village(b) {
     b.bl(0x6a9a5a, 110, { sy: 0.32, y: -6, detail: 1 });
@@ -662,8 +744,7 @@ const LANDMARKS = {
     }
   },
   greatPeak(b) {
-    b.fr(0x56727c, 250, 0, 300, { seg: 7, top: 0xf4f8ff, topAt: 0.5 });
-    b.fr(0x5f7f86, 170, 0, 190, { x: -170, z: 40, seg: 6, top: 0xf4f8ff, topAt: 0.6 }).fr(0x5f7f86, 150, 0, 160, { x: 180, z: 20, seg: 6, top: 0xf4f8ff, topAt: 0.66 });
+    ridgeline(b, 215, 148, 0x618497, { top: 0xf4f8ff, topAt: .62, under: .82 });
   },
   pyramids(b) {
     [[0, 130], [-150, 95], [130, 70]].forEach(([x, h], i) => {
@@ -672,10 +753,27 @@ const LANDMARKS = {
     b.bl(0xd9a868, 26, { x: 60, y: 14, z: -70, sy: 1.1, sx: 1.6 }).bx(0xe6b878, 12, 22, 14, { x: 86, y: 18, z: -70 });
   },
   islandVolcano(b) {
-    b.fr(0xf2dfae, 240, 200, 6, { seg: 9 });
-    b.fr(0x3f9a4a, 200, 46, 170, { y: 5, seg: 8, top: 0x6a5a4a, topAt: 0.72 });
-    b.fr(0xff6a14, 40, 40, 2, { y: 174, seg: 8, glow: true });
-    for (let i = 0; i < 5; i++) b.bl(0xf0ece8, 26 + i * 9, { x: i * 16, y: 205 + i * 34, z: i * 6, sy: 0.8, detail: 1, shade: 1 - i * 0.04 });
+    // A long green shoulder slopes up to a broken caldera. Keep the rim
+    // asymmetric so the island reads in silhouette through the sea haze.
+    b.fr(0xe5cfa4,195,175,7,{seg:11,sz:.8});
+    b.bl(0x497e78,145,{x:-14,y:12,sy:.29,sz:.8,detail:1});
+    const terraces = [[148,8,0],[103,39,5],[66,62,22],[31,103,39]];
+    const segments = 11;
+    const vertex = ([radius,h,offset],i,level) => {
+      const angle = i*TAU/segments;
+      const r = radius*(1+.14*Math.sin(3*angle+.4)+.1*Math.cos(5*angle));
+      return [offset+r*Math.cos(angle),h+level*3.5*Math.sin(2*angle+.7),r*.81*Math.sin(angle)];
+    };
+    for (let level=0; level<terraces.length-1; level++) {
+      const faces = [];
+      for (let i=0;i<segments;i++) {
+        const a=vertex(terraces[level],i,level), b0=vertex(terraces[level],i+1,level);
+        const c=vertex(terraces[level+1],i+1,level+1), d=vertex(terraces[level+1],i,level+1);
+        faces.push(...a,...b0,...c,...a,...c,...d);
+      }
+      b.emit(faces,0,35,0,0,120,[0x419473,0x478878,0x676c75][level],{});
+    }
+    for (let i=0;i<4;i++) b.bl(0xe4e4d8,9+i*3,{x:42+i*11,y:109+i*9,z:3*i,sy:.64,detail:1});
   },
   iceCastle(b) {
     b.bl(0xdcecf8, 120, { sy: 0.3, y: -8, detail: 1 });
@@ -688,13 +786,35 @@ const LANDMARKS = {
     }
   },
   greatTree(b, biome) {
-    b.fr(0x4f3626, 26, 15, 120, { seg: 8 });
-    for (let i = 0; i < 4; i++) b.fr(0x4f3626, 10, 4, 70, { y: 80, ry: i * 1.6 + 0.4, rz: 0.8, seg: 6 });
-    b.bl(pick(biome.canopy), 100, { y: 190, sy: 0.8, detail: 1 });
-    for (let i = 0; i < 6; i++) b.bl(pick(biome.canopy), R(50, 70), { x: Math.cos(i) * 80, y: R(140, 200), z: Math.sin(i) * 80, detail: 1 });
+    // A wooded shoulder seen across the valley, with its crowns rooted in the slope.
+    b.bl(0x887553,110,{y:-9,sy:.26,sz:.69,detail:1});
+    for (let i=0;i<17;i++) {
+      const x = -85+i*10.5+R(-4,4), z = R(-17,17);
+      const ground = -9+27*Math.sqrt(Math.max(0,1-(x/104)**2-(z/68)**2));
+      const size = R(8,14);
+      broadleafCrown(b,pick(biome.canopy),x,ground+size*.22,z,size*1.18,size,.9);
+    }
   },
   snowCone(b) {
-    b.fr(0x6a84a8, 300, 44, 250, { seg: 9, top: 0xffffff, topAt: 0.62 });
+    // Layer the flanks and the snow line separately so they keep their
+    // colours at distance. A staggered snow line follows the gullies.
+    const terraces = [[174,0,-16],[125,23,-12],[83,45,-4],[51,69,2],[18,100,8],[10,101,9]];
+    const colors = [0x577d77,0x59777e,0x667c95,0xcbdde3,0xf0f1ee];
+    const vertex = (level,i) => {
+      const [r,y,offset] = terraces[level], a = i*TAU/16;
+      const radius = r*(1+.09*Math.sin(3*a)+.05*Math.cos(7*a));
+      return [offset+radius*Math.cos(a), y+(level===3?8:level===4?2:3)*Math.sin(5*a),radius*.78*Math.sin(a)];
+    };
+    for (let level=0;level<terraces.length-1;level++) {
+      const faces=[];
+      for (let i=0;i<16;i++) {
+        const a=vertex(level,i), c=vertex(level+1,i+1);
+        faces.push(...a,...vertex(level,i+1),...c,...a,...c,...vertex(level+1,i));
+      }
+      b.emit(faces,0,30,0,0,101,colors[level],{under:.85});
+    }
+    b.bl(0x5b806d,69,{x:57,y:6,z:67,sy:.26,sz:.77,detail:1});
+    b.bl(0x6b8984,72,{x:-75,y:4,z:33,sy:.31,sz:.72,detail:1});
   },
   pagoda(b) {
     b.bl(0x6a9a6a, 80, { sy: 0.3, y: -6, detail: 1 });
@@ -751,8 +871,8 @@ function buildBackdrop(b, world) {
     b.place(Math.cos(a) * r, ground, Math.sin(a) * r, R(0, TAU));
     const o = { seg: 6 + Math.floor(R(0, 3)), sx: 1.5, shade: R(0.88, 1.08) };
     if (style === 'peaks') {
-      b.fr(color, w * 0.8, 0, h, { ...o, sx: 1.2, top: capGlow ? undefined : cap, topAt: capAt + R(-0.08, 0.08) });
-      if (capGlow && chance(0.45)) b.fr(cap, w * 0.8 * 0.13, 0, h * 0.13, { y: h * 0.875, seg: o.seg, sx: 1.2, glow: true });
+      ridgeline(b, w * .94, h, color, { shade: o.shade, top: cap, topAt: capAt + R(-.08, .08), under: .82, lava: capGlow });
+
     } else if (style === 'mesas') {
       const steps = 2 + Math.floor(R(0, 2));
       for (let k = 0, y = 0, rr = w * 0.75; k < steps; k++) {
@@ -760,12 +880,17 @@ function buildBackdrop(b, world) {
         b.fr(k % 2 ? cap : color, rr, rr * 0.86, sh, { ...o, y, sx: 1.3, top: cap, topAt: 0.86 });
         y += sh; rr *= R(0.55, 0.8);
       }
+    } else if (style === 'hills') {
+      b.bl(color,w,{y:-h*.16,sy:h/w*.86,sx:1.36,sz:.81,detail:1,shade:o.shade});
     } else if (style === 'dunes') {
       b.bl(color, w, { sy: h / w, sx: 1.6, detail: 1, shade: o.shade });
     } else if (style === 'islands') {
-      b.fr(0xf2dfae, w * 1.1, w * 0.9, 9, { seg: 9 }).bl(color, w * 0.8, { y: 6, sy: (h / w) * 1.1, detail: 1, shade: o.shade });
+      b.fr(0xf2dfae, w*1.04, w*.94, 7, { seg: 11 });
+      b.fr(0x53858b, w*.92, w*.69, h*.56, { y: 6, seg: 9, under:.66 });
+      b.bl(color, w*.75, { y:6+h*.53, sy:h/w*.38, detail:1, shade:o.shade });
+      b.bl(0x538d83, w*.38, { x:w*.52, y:h*.31, sy:h/w*.62, detail:1 });
     } else {
-      b.fr(color, w, 0, h, o);
+      ridgeline(b, w * 1.28, h, color, { shade: o.shade, under: .85 });
       if (style === 'shrooms' && chance(0.6)) giantShroom(b, pick(biome.canopy), R(60, 130), R(-60, 60), R(-60, 60));
     }
   }
@@ -773,7 +898,9 @@ function buildBackdrop(b, world) {
   const path = spec.path, from = path[0], to = path[path.length - 1];
   const ahead = Math.atan2(to.z - from.z, to.x - from.x);
   biome.landmarks.forEach((kind, i) => {
-    const a = ahead + (i ? R(1.6, 2.6) * (chance(0.5) ? 1 : -1) : R(-0.35, 0.35));
+    const flanking = kind === 'snowCone' || kind === 'greatTree' || kind === 'greatPeak' || kind === 'village';
+    const a = ahead + (i ? R(1.6, 2.6) * (chance(0.5) ? 1 : -1) :
+      flanking ? R(.27,.55)*(chance(.5)?1:-1) : R(-0.35, 0.35));
     const r = 480;
     b.lx = Math.cos(a) * r; b.ly = ground + 4; b.lz = Math.sin(a) * r;
     // Turned to face the course (their fronts are +z)
@@ -811,6 +938,16 @@ function shortCuts(world) {
  *   clear: yards off the fairway edge   tee: yards from the tee
  *   green: multiples of the green's size   cut: yards off the short-cut lines
  */
+function blocksTee(world, x, z, radius) {
+  const dx = x - world.tee.x, dz = z - world.tee.z;
+  if (dx * dx + dz * dz < (8.5 + radius) ** 2) return true;
+  const opening = world.spec.path[1];
+  const ax = opening.x - world.tee.x, az = opening.z - world.tee.z;
+  const len = Math.hypot(ax, az) || 1;
+  const behind = -(dx * ax + dz * az) / len;
+  return behind > 0 && behind < 12 + radius && Math.abs(dx * az - dz * ax) < (3 + radius) * len;
+}
+
 function scatterSpots(world, count, { clear, reach, apart, taken, tee, green, cut = 0 }) {
   const { spec } = world, spots = [];
   const cuts = cut ? shortCuts(world) : [];
@@ -821,7 +958,7 @@ function scatterSpots(world, count, { clear, reach, apart, taken, tee, green, cu
     if (Math.abs(x) > world.half * 0.96 || Math.abs(z) > world.half * 0.96) continue;
     if (pathInfo(spec.path, x, z).dist < spec.fairwayHalf + clear) continue;
     if (world.surfaceAt(x, z) !== 'rough') continue;
-    if (Math.hypot(x - world.tee.x, z - world.tee.z) < tee) continue;
+    if (Math.hypot(x - world.tee.x, z - world.tee.z) < tee || blocksTee(world, x, z, cut ? 14 : 6)) continue;
     if (greenDistance(spec.green, x, z) < green) continue;
     if (cuts.some(([a, b]) => segmentDistance(x, z, a, b) < cut)) continue;
     if (taken.some((t) => Math.hypot(x - t.x, z - t.z) < apart + (t.r || 0))) continue;
@@ -857,8 +994,11 @@ export function buildProps(world, rng, { lowDetail = false } = {}) {
 
   // Trees: the colliders already exist; give each one its own body
   const trees = new Builder();
+  trees.lit.flex = [];
+  trees.flexibility = ['charred', 'mushroom', 'cactus'].includes(biome.treeKind) ? 0 : 0.22;
   const grow = TREES[biome.treeKind];
   for (const t of world.trees) {
+    if (blocksTee(world, t.x, t.z, t.cr)) continue;
     trees.place(t.x, t.y - 0.1, t.z, R(0, TAU), t.s);
     own(() => grow(trees, biome));
   }
@@ -866,6 +1006,8 @@ export function buildProps(world, rng, { lowDetail = false } = {}) {
 
   // Set pieces first (they need the room), then the small stuff around them
   const props = new Builder();
+  props.lit.flex = [];
+  props.flexibility = 0;
   const taken = world.trees.map((t) => ({ x: t.x, z: t.z, r: 0 }));
   for (const [kind, count] of biome.features) {
     const spots = scatterSpots(world, Math.ceil(count * 1.5), {
@@ -879,6 +1021,7 @@ export function buildProps(world, rng, { lowDetail = false } = {}) {
     }
   }
   for (const [kind, count] of biome.props) {
+    props.flexibility = ['fern', 'marram', 'hibiscus', 'bush', 'bamboo'].includes(kind) ? 0.7 : 0;
     const spots = scatterSpots(world, Math.ceil(count * (lowDetail ? 0.9 : 1.5)), {
       clear: 4, reach: 80, apart: 3, taken, tee: 13, green: 1.5,
     });
@@ -903,5 +1046,13 @@ export function buildProps(world, rng, { lowDetail = false } = {}) {
 
   const propsMesh = finish(props, 'props', true);
   propsMesh.receiveShadow = true;
-  return { trees: finish(trees, 'trees', true), props: propsMesh, backdrop: finish(backdrop, 'backdrop', false), glow, placed };
+  const skyline = finish(backdrop, 'backdrop', false);
+  // Far terrain rises above the valley haze. Keep its layered albedo visible
+  // under rain while still letting a gameplay fog bank obscure everything.
+  skyline.material.onBeforeCompile = shader => {
+    shader.fragmentShader = shader.fragmentShader.replace('#include <fog_fragment>',
+      THREE.ShaderChunk.fog_fragment.replace('fogColor, fogFactor',
+        'fogColor, fogFactor * mix(1.0, 0.70, smoothstep(90.0, 200.0, fogFar))'));
+  };
+  return { trees: finish(trees, 'trees', true), props: propsMesh, backdrop: skyline, glow, placed };
 }

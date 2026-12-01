@@ -1,0 +1,61 @@
+.round-title .title-actions {
+  width: min(360px, 100%);
+  background: #173d34f5;
+  padding: 12px;
+  border-radius: 20px;
+}
+.round-title .primary-play { width: 100%; border-radius: 13px; }
+.round-title .primary-play strong { display: block; font-size: 25px; line-height: 1.3; }
+.round-title .primary-play small { display: block; font-size: 13px; font-weight: 550; }
+.round-title .primary-play small:first-child { font-size: 11px; font-weight: 700; letter-spacing: .12em; }
+.round-title .title-options { display: flex; flex-wrap: wrap; gap: 0 20px; margin: 8px 8px 0; }
+.title-options details[open] { width: 100%; }
+.title-options summary, .hole-guide summary, .score-breakdown summary {
+  cursor: pointer; min-height: 44px; align-content: center; font-weight: 600; font-size: 15px; color: #fff4d9;
+}
+.title-options .mode-grid, .clubhouse-tools .title-more { margin: 0 0 10px; }
+.clubhouse-tools .title-foot { margin: 8px 0; }
+.title-options .kuri-dock { width: 100%; }
+.hole-flyover.intro {
+  pointer-events: auto; width: min(410px, calc(100% - var(--sal) - var(--sar) - 24px));
+  max-height: calc(100dvh - var(--sat) - var(--sab) - 25px); overflow-y: auto;
+  bottom: calc(var(--sab) + 14px); padding: 14px 18px 8px;
+  text-align: left; text-shadow: none; background: #163a32f7; border-radius: 18px;
+}
+.hole-flyover .num { color: #ffe3a1; font-size: 12px; letter-spacing: .09em; }
+.hole-flyover .name { font-size: clamp(27px, 6vw, 35px); margin: 4px 0; }
+.hole-objective { font-size: 16px; line-height: 1.3; margin: 5px 0 9px; }
+.tee-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 0 12px; align-items: start; }
+.tee-actions .btn { margin: 0; padding: 9px; min-height: 44px; font-size: 17px; }
+.hole-guide { display: contents; }
+.hole-guide summary { text-align: center; }
+.guide-body { grid-column: 1 / -1; padding: 10px 2px 4px; font-size: 14px; }
+.guide-body .tip { display: flex; margin: 8px 0 0; }
+.score-breakdown { margin: 16px 0; text-align: left; border-block: 1px solid #e7f1d835; }
+.score-breakdown summary { padding: 0 4px; }
+.score-breakdown summary b { color: #ffdc82; float: right; }
+.record-split, .replay-island small { display: block; font-size: 14px; }
+.round-title summary:focus-visible, .hole-guide summary:focus-visible, .score-breakdown summary:focus-visible { outline: 3px solid #ffe5a4; outline-offset: 2px; border-radius: 6px; }
+@media (min-width: 850px) {
+  .hole-flyover.intro { right: auto; left: max(24px, var(--sal)); bottom: max(20px, var(--sab)); }
+}
+@media (max-height: 490px) and (orientation: landscape) {
+  .round-title .title-actions { max-height: calc(100dvh - var(--sat) - var(--sab) - 28px); overflow-y: auto; }
+  .hole-flyover.intro { left: max(12px, var(--sal)); right: auto; bottom: calc(var(--sab) + 6px); }
+}
+.shot-plan { pointer-events: auto; text-align: right; }
+.shot-plan button { min-height: 44px; min-width: 44px; padding: 5px 10px; background: #15392f; color: #fff4da; border: 1px solid #b4caac; border-radius: 10px; font-family: inherit; font-size: 14px; font-weight: 600; cursor: pointer; }
+#hud.planning-shot .swing-btn { visibility: hidden; }
+#hud.planning-shot :is(.tutorial, .callouts, .kuri-dock, .hole-tools, .course-action, .round-details) { visibility: hidden; }
+#plan-steps small { display: block; margin-top: 5px; }
+.shot-plan .plan-toggle[aria-expanded="true"] { background: #ffe2a0; color: #283126; }
+#plan-steps { margin-top: 4px; padding: 6px; border-radius: 12px; background: #15392f; color: #fff4da; text-align: center; }
+.plan-value { display: block; font-size: 13px; padding: 0 3px 5px; }
+.plan-buttons { display: flex; gap: 4px; }
+.shot-plan[hidden], #plan-steps[hidden] { display: none; }
+#hud .putt-continue {
+  position: absolute; right: max(12px, var(--sar)); bottom: max(12px, var(--sab));
+  padding: 10px 18px; min-height: 44px; color: #fff4da; background: #173d34;
+  border: 1px solid #c4cbb0; border-radius: 12px; font: inherit; cursor: pointer; pointer-events: auto;
+}
+#hud.putt-outcome :is(.side-left,.side-right,.kuri-dock) { visibility: hidden; }

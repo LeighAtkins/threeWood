@@ -29,6 +29,10 @@ export class CameraRig {
     this._v = new THREE.Vector3();
     // A scratch camera for asking "where would this land on screen?" of a
     // framing before it is used
+    this.dogCamera = new THREE.Vector3();
+    this.dogLook = new THREE.Vector3();
+    this.addressCamera = new THREE.Vector3();
+    this.addressLook = new THREE.Vector3();
     this._cam = new THREE.PerspectiveCamera();
   }
 
@@ -70,19 +74,21 @@ export class CameraRig {
     this.mode = 'preview';
     this.stiffness = 4.5;
     let ex = ball.x, ey = ball.y, ez = ball.z;
-    for (let i = 0; i < points.length; i += 3) { ex = points[i]; ey = points[i + 1]; ez = points[i + 2]; }
+    let apexX = ex, apexY = ey, apexZ = ez;
+    for (let i = 0; i < points.length; i += 3) {
+      ex = points[i]; ey = points[i + 1]; ez = points[i + 2];
+      if (ey > apexY) { apexX = ex; apexY = ey; apexZ = ez; }
+    }
     const span = Math.max(4, Math.hypot(ex - ball.x, ez - ball.z));
     const mx = (ball.x + ex) / 2, mz = (ball.z + ez) / 2, my = (ball.y + ey) / 2;
-    // High behind the ball, looking down the line at the landing: the path
-    // on the ground and where it ends are what matter (the top of a high
-    // arc may leave the frame). Pull back only until both ends fit.
+    // Give lofted approaches room above the green while retaining the takeoff point.
     let back = span * 0.22 + 3;
     for (let i = 0; i < 8; i++) {
       const up = back * 0.9 + 2.5;
       this.wantPos.set(ball.x - dirX * back, Math.max(ball.y, ey) + up, ball.z - dirZ * back);
-      this.wantLook.set(mx, my, mz);
+      this.wantLook.set(mx, my + Math.max(0, apexY - my) * .28, mz);
       let ok = true;
-      for (const [x, y, z] of [[ball.x, ball.y, ball.z], [ex, ey, ez]]) {
+      for (const [x, y, z] of [[ball.x, ball.y, ball.z], [apexX, apexY, apexZ], [ex, ey, ez]]) {
         const v = this.ndc(x, y, z);
         if (v.z >= 1 || Math.abs(v.x) > 0.8 || v.y < -0.78 || v.y > 0.82) { ok = false; break; }
       }
@@ -131,19 +137,38 @@ export class CameraRig {
   birdseye(ball, dirX, dirZ, points) {
     this.mode = 'birdseye';
     this.stiffness = 3.5;
-    let cx = ball.x, cz = ball.z, n = 1;
-    for (let i = 0; i < points.length; i += 9) { cx += points[i]; cz += points[i + 2]; n++; }
-    cx /= n; cz /= n;
-    let h = 14;
-    for (let k = 0; k < 10; k++) {
-      this.wantPos.set(cx - dirX * h * 0.32, ball.y + h, cz - dirZ * h * 0.32);
-      this.wantLook.set(cx + dirX * h * 0.06, ball.y, cz + dirZ * h * 0.06);
-      let ok = true;
-      const test = (x, y, z) => { const v = this.ndc(x, y, z); return v.z < 1 && Math.abs(v.x) < 0.86 && v.y > -0.5 && v.y < 0.8; };
-      if (!test(ball.x, ball.y, ball.z)) ok = false;
-      for (let i = 0; ok && i < points.length; i += 9) if (!test(points[i], points[i + 1], points[i + 2])) ok = false;
-      if (ok) break;
-      h *= 1.18;
+    const projection = this.camera.projectionMatrix.elements;
+    const tanX = 1 / projection[0], tanY = 1 / projection[5];
+    // Frame the extents, including the ball. A long, slow tail in a banked
+    // preview produces many samples near its end and biases a sample average.
+    let left = 0, right = 0, back = 0, front = 0;
+    const ceiling = this.world?.ceilingAt;
+    const headroom = ceiling ? ceiling(ball.x, ball.z) - ball.y - 4 : Infinity;
+    for (let i = 0; i < points.length; i += 3) {
+      const dx = points[i] - ball.x, dz = points[i + 2] - ball.z;
+      const across = -dx * dirZ + dz * dirX, along = dx * dirX + dz * dirZ;
+      // A low cave roof limits the overview to the first playable stretch.
+      if (Math.abs(across) > headroom * tanX || Math.abs(along) > headroom * tanY) break;
+      left = Math.min(left, across); right = Math.max(right, across);
+      back = Math.min(back, along); front = Math.max(front, along);
+    }
+    const midSide = (left + right) / 2, midAlong = (back + front) / 2;
+    const cx = ball.x + dirX * midAlong - dirZ * midSide;
+    const cz = ball.z + dirZ * midAlong + dirX * midSide;
+    let h = Math.max(14, (right - left + 3) / (1.52 * tanX), (front - back + 3) / (1.08 * tanY));
+    for (let k = 0; k < 6; k++) {
+      const height = Math.min(h, headroom);
+      // Leave the bottom of the viewport free for the putt controls.
+      const bias = (.21 + projection[9]) * height * tanY;
+      this.wantLook.set(cx - dirX * bias, ball.y, cz - dirZ * bias);
+      this.wantPos.set(this.wantLook.x - dirX * height * .28, ball.y + height, this.wantLook.z - dirZ * height * .28);
+      let fits = true;
+      for (const side of [left, right]) for (const along of [back, front]) {
+        const v = this.ndc(ball.x + dirX * along - dirZ * side, ball.y, ball.z + dirZ * along + dirX * side);
+        if (Math.abs(v.x) > .82 || v.y < -.38 || v.y > .81) fits = false;
+      }
+      if (fits || height === headroom) break;
+      h *= 1.12;
     }
   }
 
@@ -152,7 +177,9 @@ export class CameraRig {
     this.world = world;
     this.blockers = [
       ...world.trees.map((t) => ({ x: t.x, y: t.cy, z: t.z, r: t.cr + 0.6 })),
-      ...placed.filter((p) => p.type === 'feature').map((p) => ({ x: p.x, y: p.y + p.h * 0.4, z: p.z, r: p.r })),
+      ...placed.filter(p => p.type === 'feature' || (p.type === 'prop' && p.r >= .7))
+        .map(p => ({ x: p.x, y: p.y + p.h * .4, z: p.z,
+          r: p.type === 'prop' ? p.r * (p.scale || 1.8) : p.r })),
     ];
   }
 
@@ -181,21 +208,48 @@ export class CameraRig {
     this.camera.updateProjectionMatrix();
   }
 
-  cut() { this.snap = true; }
+  cut() {
+    this.pos.copy(this.wantPos);
+    this.look.copy(this.wantLook);
+    this.snap = true;
+  }
 
   addShake(amount) { this.shake = Math.max(this.shake, amount); }
 
   ground(x, z) { return this.world ? this.world.heightAt(x, z) : 0; }
 
   /** Behind the ball, looking along (dirX, dirZ). `reach` = shot length. */
-  aim(ball, dirX, dirZ, reach) {
+  aim(ball, dirX, dirZ, reach, options = {}) {
     this.mode = 'aim';
     this.stiffness = 7;
     const k = Math.max(0, Math.min(1, reach / 150));
-    const back = 4.2 + 4.2 * k + (this.portrait ? 0.8 : 0);
-    const up = 2.1 + 3.4 * k + (this.portrait ? 0 : 0.6);
+    this.swingZoom = THREE.MathUtils.clamp(options.swingZoom ?? 0, 0, 1);
+    const dog = options.dogFocus;
+    this.dogWeight = dog?.pos && dog.camperPos ? THREE.MathUtils.clamp(dog.weight ?? 0, 0, 1) : 0;
+    const back = (4.2 + 4.2 * k + (this.portrait ? 0.8 : 0)) * (1 - .24 * this.swingZoom);
+    const teeSlope = .45;
+    const up = back * teeSlope;
     const ahead = 6 + 30 * k;
-    this.wantPos.set(ball.x - dirX * back, ball.y + up, ball.z - dirZ * back);
+    const { spec, tee } = this.world;
+    const onTee = tee && Math.hypot(ball.x - tee.x, ball.z - tee.z) < 2;
+    this.longTee = onTee && (spec?.par >= 4 || reach >= 135);
+    let shoulder = onTee ? (this.portrait ? .8 : .55) : 0;
+    let yaw = 0;
+    if (onTee && spec) {
+      const bend = ['doglegL', 'doglegR', 'cape'].includes(spec.archetype);
+      const focal = bend ? spec.green : spec.water?.[0];
+      if (focal) {
+        const gx = focal.x - ball.x, gz = focal.z - ball.z;
+        const turn = Math.atan2(dirX * gz - dirZ * gx, dirX * gx + dirZ * gz);
+        yaw = THREE.MathUtils.clamp(.38 * turn, -.125, .125);
+        if (Math.abs(turn) > .02) shoulder *= -Math.sign(turn);
+      }
+    }
+    // Bias the distant shot line left of the portrait minimap while keeping
+    // the near-ball shoulder parallax that separates the golfer and landing.
+    if (onTee && this.camera.aspect < .75) yaw = .006 + Math.max(0, yaw) * .18;
+    this.wantPos.set(ball.x - dirX * back - dirZ * shoulder, ball.y + up,
+      ball.z - dirZ * back + dirX * shoulder);
     // Never park the lens inside a tree: tuck in tight behind the ball instead
     for (const t of this.world.trees) {
       if (Math.hypot(this.wantPos.x - t.x, this.wantPos.z - t.z) < t.cr + 1.2) {
@@ -203,13 +257,140 @@ export class CameraRig {
         break;
       }
     }
-    this.wantLook.set(ball.x + dirX * ahead, ball.y + 0.3, ball.z + dirZ * ahead);
+    const cameraBack = Math.hypot(ball.x - this.wantPos.x, ball.z - this.wantPos.z);
+    const lx = ball.x + dirX * reach, lz = ball.z + dirZ * reach;
+    const targetY = this.ground(lx, lz);
+    this.aimLanding = options.landing ?? { x: lx, y: targetY, z: lz };
+    this.aimArcCrown = onTee ? options.arcCrown : null;
+    this.aimCup = options.cup ?? this.world.cup ?? this.aimLanding;
+    this.teeCrestSlope = -Infinity;
+    this.teeHasCrest = false;
+    const teeGround = this.ground(ball.x, ball.z);
+    this.onTee = onTee;
+    this.downhillTee = onTee && targetY < teeGround - .5;
+    if (this.downhillTee) {
+      this.wantPos.y = Math.max(this.ground(this.wantPos.x, this.wantPos.z) + .9,
+        Math.min(this.wantPos.y, ball.y + cameraBack * .32));
+    }
+    const originalY = this.wantPos.y;
+    for (const fraction of [.10, .20, .25, .35, .50, .65, .75, .80]) {
+      if (reach <= 0) break;
+      const along = reach * fraction;
+      const terrain = this.ground(ball.x + dirX * along, ball.z + dirZ * along);
+      // Level turf already falls below the landing ray. Reserve the extra
+      // clearance for terrain rising above the tee-to-landing grade.
+      const grade = THREE.MathUtils.lerp(teeGround, targetY, fraction);
+      if (terrain > grade + .2) this.teeHasCrest = true;
+      const clearance = this.longTee && terrain <= grade ? .15 : 1.25;
+      const slope = (terrain + clearance - targetY) / (reach - along);
+      this.teeCrestSlope = Math.max(this.teeCrestSlope, slope);
+      // Solve for the camera elevation that clears this crest on the landing sightline.
+      this.wantPos.y = Math.max(this.wantPos.y, targetY + slope * (reach + cameraBack));
+    }
+    this.teeCrestFloor = targetY + this.teeCrestSlope * reach;
+    this.crestLift = this.wantPos.y - originalY;
+    // When a distant crest raises the lens, pull back along the same landing
+    // sightline until the ball and landing can share the vertical field of view.
+    const landingSlope = (this.wantPos.y - targetY) / Math.max(1, reach + cameraBack);
+    const excessHeight = this.wantPos.y - ball.y - teeSlope * cameraBack;
+    if (!this.downhillTee && excessHeight > 0 && landingSlope < teeSlope && cameraBack >= back - .001) {
+      const retreat = Math.min(back, excessHeight / (teeSlope - landingSlope));
+      const x = this.wantPos.x - dirX * retreat, z = this.wantPos.z - dirZ * retreat;
+      if (!this.world.trees.some(t => Math.hypot(x - t.x, z - t.z) < t.cr + 1.2)) {
+        this.wantPos.set(x, this.wantPos.y + landingSlope * retreat, z);
+      }
+    }
+    // Aim just below the landing sightline to leave room above the green.
+    const distanceBack = Math.hypot(ball.x - this.wantPos.x, ball.z - this.wantPos.z);
+    this.wantLook.set(ball.x + dirX * ahead, this.wantPos.y - (ahead + distanceBack) * (landingSlope + .08), ball.z + dirZ * ahead);
+    this.wantLook.x = ball.x + ahead * (dirX * Math.cos(yaw) - dirZ * Math.sin(yaw));
+    this.wantLook.z = ball.z + ahead * (dirX * Math.sin(yaw) + dirZ * Math.cos(yaw));
     // The ball itself must be in the picture, whatever the screen's shape
     this.fit(ball.x, ball.y, ball.z, -0.5);
+    this.fitAimTargets(ball, dirX, dirZ);
+    if (this.dogWeight > 0) {
+      const a = dog.camperPos, b = dog.pos;
+      const mx = (a.x + b.x) / 2, mz = (a.z + b.z) / 2;
+      const my = ((a.y ?? this.ground(a.x, a.z)) + (b.y ?? this.ground(b.x, b.z))) / 2;
+      // Face the line between the two subjects so neither hides the other.
+      const dx = b.x - a.x, dz = b.z - a.z, separation = Math.hypot(dx, dz);
+      const side = dz * dirX - dx * dirZ > 0 ? -1 : 1;
+      const nx = separation > .01 ? side * dz / separation : -dirX;
+      const nz = separation > .01 ? -side * dx / separation : -dirZ;
+      this.addressCamera.copy(this.wantPos);
+      this.addressLook.copy(this.wantLook);
+      const halfWidth = Math.tan(THREE.MathUtils.degToRad(this.camera.fov * .5)) * this.camera.aspect;
+      const pairDistance = Math.max(4.9, (separation * .5 + .65) / Math.max(.12, halfWidth * .72));
+      this.dogCamera.set(mx + nx * pairDistance, my + 1.35, mz + nz * pairDistance);
+      this.dogLook.set(mx, my + .78, mz);
+      this.blendDogFocus();
+    }
+  }
+
+  blendDogFocus() {
+    this.wantPos.lerp(this.dogCamera, this.dogWeight);
+    this.wantLook.lerp(this.dogLook, this.dogWeight);
+  }
+
+  fitAimTargets(ball, dirX, dirZ, feet = ball) {
+    const limit = this.portrait ? .76 : .72;
+    const proj = this.camera.projectionMatrix.elements;
+    const cup = this.aimCup, land = this.aimLanding;
+    for (let i = 0; i < 12; i++) {
+      let top = limit;
+      for (const target of [land, cup]) {
+        const y = target.y ?? this.ground(target.x, target.z);
+        const p = this.ndc(target.x, y + (target === cup ? 4.1 : 0), target.z);
+        if (Math.abs(p.z) < 1) top = Math.max(top, p.y);
+      }
+      if (this.aimArcCrown) {
+        const { x, y, z } = this.aimArcCrown;
+        // Keep the top of the airborne line inside the image. The flag and
+        // landing sit farther below the top edge to leave space for labels.
+        const p = this.ndc(x, y, z);
+        if (Math.abs(p.z) < 1) top = Math.max(top, p.y - (.88 - limit));
+      }
+      const distance = Math.hypot(this.wantLook.x - this.wantPos.x, this.wantLook.z - this.wantPos.z);
+      if (top > limit) {
+        const pitch = Math.atan2(this.wantLook.y - this.wantPos.y, distance);
+        const correction = Math.atan((top + proj[9]) / proj[5]) - Math.atan((limit + proj[9]) / proj[5]);
+        this.wantLook.y = this.wantPos.y + distance * Math.tan(pitch + correction);
+      }
+      const radius = (feet.scale ?? 0) * .35;
+      let low = 1, high = -1, bottom = 1;
+      for (const x of [feet.x - radius, feet.x + radius]) {
+        for (const z of [feet.z - radius, feet.z + radius]) {
+          const p = this.ndc(x, feet.y, z);
+          low = Math.min(low, p.x);
+          high = Math.max(high, p.x);
+          bottom = Math.min(bottom, p.y);
+        }
+      }
+      for (const target of [ball, land, cup]) {
+        const p = this.ndc(target.x, (target.y ?? this.ground(target.x, target.z)) + (target === cup ? 4.1 : 0), target.z);
+        low = Math.min(low, p.x);
+        high = Math.max(high, p.x);
+      }
+      const feetFit = bottom >= -.68 && this.ndc(feet.x, feet.y, feet.z).y >= -.63;
+      if (feetFit && low >= -.9 && high <= .9) break;
+      if (low < -.9 || high > .9) {
+        const shift = (Math.min(0, low + .89) + Math.max(0, high - .89)) * distance / proj[0];
+        this.wantLook.x -= dirZ * shift;
+        this.wantLook.z += dirX * shift;
+        if (high - low < 1.78 && feetFit) continue;
+      }
+      // Back up along the landing sightline when raising pitch costs foreground room.
+      const retreat = Math.max(.6, this.wantPos.distanceTo(ball) * .12);
+      const along = (land.x - this.wantPos.x) * dirX + (land.z - this.wantPos.z) * dirZ;
+      this.wantPos.y += retreat * (this.wantPos.y - (land.y ?? this.ground(land.x, land.z))) / Math.max(1, along);
+      this.wantPos.x -= dirX * retreat;
+      this.wantPos.z -= dirZ * retreat;
+    }
   }
 
   /** Putting view: ball near the bottom of frame, cup beyond it. */
-  putt(ball, dirX, dirZ, distance, lift = 0) {
+  putt(ball, dirX, dirZ, distance, lift = 0, golfer = null) {
+    if (this.mode !== 'putt') this.snap = true;
     this.mode = 'putt';
     this.stiffness = 7;
     const d = Math.min(distance, 28);
@@ -223,23 +404,161 @@ export class CameraRig {
     const ahead = Math.max(1.5, d * 0.62);
     this.wantLook.set(ball.x + dirX * ahead, ball.y + lift, ball.z + dirZ * ahead);
     this.fit(ball.x, ball.y, ball.z, -0.42);
+    const cup = this.world?.cup;
+    const cupX = cup?.x ?? ball.x + dirX * distance;
+    const cupZ = cup?.z ?? ball.z + dirZ * distance;
+    this.puttCup = { x: cupX, y: cup?.y ?? this.ground(cupX, cupZ), z: cupZ };
+    if (golfer && distance <= 5 && !this.world?.lane) {
+      // Centre the cast of a short putt: shoes, ball and cup. Aiming the
+      // optical axis down the shot line alone leaves half the phone empty.
+      this.wantLook.set((golfer.x * 2 + ball.x + cupX) / 4,
+        (golfer.y + ball.y) / 2 + golfer.scale * .32,
+        (golfer.z * 2 + ball.z + cupZ) / 4);
+      this.wantPos.set(ball.x - dirX * 2.15 - dirZ * .72, ball.y + 1.38,
+        ball.z - dirZ * 2.15 + dirX * .72);
+      const points = [ball, this.puttCup];
+      for (const side of [-.22, .22]) {
+        const x = golfer.x + side * dirX, z = golfer.z + side * dirZ;
+        points.push({ x, y: golfer.y, z }, { x, y: golfer.y + golfer.scale * 1.03, z });
+      }
+      for (let i = 0; i < 24; i++) {
+        this.wantPos.y = Math.max(this.wantPos.y, this.ground(this.wantPos.x, this.wantPos.z) + .85);
+        if (points.every(p => {
+          const v = this.ndc(p.x, p.y, p.z);
+          return v.z > -1 && v.z < 1 && Math.abs(v.x) < .81 && v.y > -.43 && v.y < .66;
+        })) break;
+        this.wantPos.sub(this.wantLook).multiplyScalar(1.08).add(this.wantLook);
+      }
+      return;
+    }
+    if (golfer) this.frameHuman(ball, dirX, dirZ, golfer);
+  }
+
+  /** Keep the whole address pose and the cup clear of the putting controls. */
+  frameHuman(ball, dirX, dirZ, golfer) {
+    if (this.mode === 'putt') {
+      const points = [ball, this.puttCup];
+      const radius = golfer.scale * .35;
+      for (const x of [golfer.x - radius, golfer.x + radius]) {
+        for (const z of [golfer.z - radius, golfer.z + radius]) {
+          for (const y of [golfer.y - .03, golfer.y + golfer.scale * 1.05]) points.push({ x, y, z });
+        }
+      }
+      for (let i = 0; i < 32; i++) {
+        this.wantPos.y = Math.max(this.wantPos.y, this.ground(this.wantPos.x, this.wantPos.z) + .9);
+        if (points.every(({ x, y, z }) => {
+          const p = this.ndc(x, y, z);
+          return p.z > -1 && p.z < 1 && p.x >= -.55 && p.x <= .71 && p.y >= -.51 && p.y <= .71;
+        })) break;
+        // Dolly along the optical axis so every point converges toward the safe area.
+        this.wantPos.sub(this.wantLook).multiplyScalar(1.12).add(this.wantLook);
+      }
+      return;
+    }
+    if (this.mode === 'aim' && this.dogWeight > 0) {
+      this.wantPos.copy(this.addressCamera);
+      this.wantLook.copy(this.addressLook);
+    }
+    if (this.mode === 'aim' && this.onTee && this.camera.aspect < .75) {
+      // Put the lens between the player and ball laterally. Panning alone to
+      // clear the minimap would crop the golfer's outside shoulder.
+      const side = (golfer.z - this.wantPos.z) * dirX - (golfer.x - this.wantPos.x) * dirZ;
+      const x = this.wantPos.x - dirZ * side * .7, z = this.wantPos.z + dirX * side * .7;
+      if (!this.world.trees.some(tree => Math.hypot(x - tree.x, z - tree.z) < tree.cr + 1.2)) {
+        this.wantPos.set(x, Math.max(this.wantPos.y, this.ground(x, z) + .9), z);
+      }
+    }
+    if (this.mode === 'aim' && (this.longTee || this.downhillTee)) {
+      // Size the address pose while retaining its shoulder offset and crest clearance.
+      const footY = this.ndc(golfer.x, golfer.y, golfer.z).y;
+      const span = this.ndc(golfer.x, golfer.y + golfer.scale * .96, golfer.z).y - footY;
+      const targetSpan = (this.portrait ? .38 : .46) / (1 - .24 * this.swingZoom);
+      const back = (ball.x - this.wantPos.x) * dirX + (ball.z - this.wantPos.z) * dirZ;
+      if (span > 0 && span < targetSpan && back > 0) {
+        const advance = back * (1 - span / targetSpan);
+        const x = this.wantPos.x + dirX * advance, z = this.wantPos.z + dirZ * advance;
+        if (!this.world.trees.some(t => Math.hypot(x - t.x, z - t.z) < t.cr + 1.2)) {
+          const y = ball.y + (this.wantPos.y - ball.y) * (1 - advance / back);
+          this.wantPos.set(x, Math.max(this.ground(x, z) + .9, y, this.teeCrestFloor + this.teeCrestSlope * (back - advance)), z);
+        }
+      }
+      this.fit(golfer.x, golfer.y, golfer.z, -.53);
+    }
+    if (this.mode === 'aim' && (this.crestLift > 0 || this.longTee || this.downhillTee)) {
+      this.fitAimTargets(ball, dirX, dirZ, golfer);
+      if (this.onTee) this.keepTeeAddressReadable(ball, dirX, dirZ, golfer);
+      if (this.dogWeight > 0) this.blendDogFocus();
+      return;
+    }
+    const center = { x: golfer.x, y: golfer.y + golfer.scale * .48, z: golfer.z };
+    // Keep the landing sightline while sizing the golfer at address.
+    for (let i = 0; i < 8; i++) {
+      const foot = this.ndc(golfer.x, golfer.y, golfer.z).clone();
+      const head = this.ndc(golfer.x, golfer.y + golfer.scale * .96, golfer.z).clone();
+      const span = head.y - foot.y;
+      const min = this.portrait ? .44 : .48, max = this.portrait ? .72 : .85;
+      if (span > min && span < max) break;
+      const target = (span < min ? min : max) / (1 - .24 * (this.swingZoom ?? 0));
+      const factor = Math.max(.8, Math.min(1.25, span / target));
+      this.wantPos.sub(ball).multiplyScalar(factor).add(ball);
+      this.fit(ball.x, ball.y, ball.z, -.42);
+    }
+    if (this.portrait) {
+      const p = this.ndc(center.x, center.y, center.z);
+      if (p.x < -.65) {
+        const halfWidth = this.wantPos.distanceTo(this.wantLook) / this.camera.projectionMatrix.elements[0];
+        const shift = (-.65 - p.x) * halfWidth;
+        this.wantLook.x += dirZ * shift;this.wantLook.z -= dirX * shift;
+      }
+    }
+    if (this.mode === 'aim') {
+      this.fitAimTargets(ball, dirX, dirZ, golfer);
+      if (this.onTee) this.keepTeeAddressReadable(ball, dirX, dirZ, golfer);
+      if (this.dogWeight > 0) this.blendDogFocus();
+    }
+  }
+
+  keepTeeAddressReadable(ball, dirX, dirZ, golfer) {
+    const foot = this.ndc(golfer.x, golfer.y, golfer.z).y;
+    const height = this.ndc(golfer.x, golfer.y + .96 * golfer.scale, golfer.z).y - foot;
+    const minimum = this.portrait ? .32 : .40;
+    if (height >= minimum && foot >= -.68) return;
+
+    // A distant ridge can require a bird's-eye view to see the landing.
+    // When that would hide the address, frame the player and the shot line.
+    const back = golfer.scale * .96 * this.camera.projectionMatrix.elements[5]
+      / (minimum * 1.14) * (1 - .24 * this.swingZoom);
+    const side = ((golfer.z - ball.z) * dirX - (golfer.x - ball.x) * dirZ) * .65;
+    const x = ball.x - dirX * back - dirZ * side;
+    const z = ball.z - dirZ * back + dirX * side;
+    if (this.world.trees.some(tree => Math.hypot(x - tree.x, z - tree.z) < tree.cr + 1.2)) return;
+    const addressPitch = this.aimArcCrown && !this.teeHasCrest ? .16 : .32;
+    this.wantPos.set(x, Math.max(this.ground(x, z) + .9, ball.y + addressPitch * back), z);
+    const offset = this.camera.aspect < .75 ? .5 : 0;
+    this.wantLook.set(ball.x + dirX * 32 - dirZ * offset, ball.y,
+      ball.z + dirZ * 32 + dirX * offset);
+    this.fit(golfer.x, golfer.y, golfer.z, -.53);
+    if (this.aimArcCrown) this.fitAimTargets(ball, dirX, dirZ, golfer);
   }
 
   /** Follow a ball in flight from behind and above. */
-  chase(ball) {
-    if (this.mode !== 'chase') {
+  chase(ball, dt = 1 / 60) {
+    const entering = this.mode !== 'chase';
+    if (entering) {
       this.mode = 'chase';
       this.chaseT = 0;
+      this.chaseDir = { x: 0, z: 0 };
     }
-    this.chaseT += 1 / 60;
+    this.chaseT += dt;
     // Ease in from the address view, then stay tight on the ball
     this.stiffness = Math.min(9, 2.5 + this.chaseT * 9);
     const vh = Math.hypot(ball.vx, ball.vz) || 1;
     // Direction of travel, smoothed: a ball rising almost straight up (a
     // wedge) has little sideways speed, and the camera must not spin with it
     const ndx = ball.vx / vh, ndz = ball.vz / vh;
-    if (this.chaseT < 0.05 || !this.chaseDir) this.chaseDir = { x: ndx, z: ndz };
-    else { this.chaseDir.x += (ndx - this.chaseDir.x) * 0.1; this.chaseDir.z += (ndz - this.chaseDir.z) * 0.1; }
+    const follow = entering ? 1 : 1 - Math.exp(-6.32 * dt);
+    this.chaseDir.x += (ndx - this.chaseDir.x) * follow;
+    this.chaseDir.z += (ndz - this.chaseDir.z) * follow;
     const dl = Math.hypot(this.chaseDir.x, this.chaseDir.z) || 1;
     const dx = this.chaseDir.x / dl, dz = this.chaseDir.z / dl;
     const height = Math.max(0, ball.y - this.ground(ball.x, ball.z));
@@ -260,7 +579,7 @@ export class CameraRig {
    * frame when it lands however far it then rolls, and moved if a tree or a
    * building would be in the way.
    */
-  landing(ball, plan, fromX, fromZ) {
+  landing(ball, plan, fromX, fromZ, dt = 1 / 60) {
     if (this.mode !== 'landing') {
       this.mode = 'landing';
       this.lookLift = 0.25;
@@ -297,7 +616,7 @@ export class CameraRig {
     // sits a third of the way down the screen and must not cover the ball
     const dist = Math.hypot(this.pos.x - ball.x, this.pos.z - ball.z);
     const lift = ball.mode === 'air' ? 0.25 : 0.25 + dist * 0.17;
-    this.lookLift = (this.lookLift ?? 0.25) + (lift - (this.lookLift ?? 0.25)) * 0.08;
+    this.lookLift = (this.lookLift ?? 0.25) + (lift - (this.lookLift ?? 0.25)) * (1 - Math.exp(-5 * dt));
     // A ball still high above its landing spot: look between the two, so the
     // ground it is falling onto stays in frame instead of an empty sky
     const ly = this.ground(plan.landX, plan.landZ);

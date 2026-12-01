@@ -1,3 +1,5 @@
+import { pathInfoInto } from '../course/shapes.js';
+
 /**
  * Ball physics — pure and deterministic (no THREE, no DOM, no Math.random).
  *
@@ -73,12 +75,13 @@ export function copyBall(src, dst = {}) {
 /** Put a resting ball on the ground at (x, z). */
 export function placeBall(ball, world, x, z) {
   ball.x = x; ball.z = z;
-  ball.y = world.heightAt(x, z) + BALL_R;
+  if (world.lane) constrainToLane(ball, world.lane);
+  ball.y = world.heightAt(ball.x, ball.z) + BALL_R;
   ball.vx = ball.vy = ball.vz = 0;
   ball.back = ball.side = 0;
   ball.mode = 'rest';
-  ball.surface = world.surfaceAt(x, z);
-  ball.dryX = x; ball.dryZ = z;
+  ball.surface = world.surfaceAt(ball.x, ball.z);
+  ball.dryX = ball.x; ball.dryZ = ball.z;
   ball.cupLock = false;
   ball.lastTree = -1;
 }
@@ -144,9 +147,9 @@ function outOfBounds(ball, world) {
  * Advance one fixed step. Pushes { type, ... } records into `events`:
  *   land, bounce, roll, tree, splash, oob, lipout, holed, rest
  */
-export function stepBall(ball, world, env, dt, events) {
+export function stepBall(ball, world, env, dt, events, lipSave = false) {
   if (ball.mode === 'air') stepAir(ball, world, env, dt, events);
-  else if (ball.mode === 'roll') stepRoll(ball, world, dt, events);
+  else if (ball.mode === 'roll') stepRoll(ball, world, dt, events, lipSave);
   else return;
   ball.time += dt;
 }
@@ -277,57 +280,34 @@ function stepAir(ball, world, env, dt, events) {
   events.push({ type: 'bounce', x: ball.x, y: h, z: ball.z, surface, speed: impact });
 }
 
-/**
- * Crazy golf: the lane is a billiard table. Rails along both sides (lane.side
- * from the centre line) and square across both ends (lane.end past them):
- * the ball bounces off, losing a little, and can never leave. At a bend the
- * nearest leg of the lane decides, so the inside of a corner is open table.
- */
-const CUSHION = 0.72; // how much of the speed into a rail comes back off it
+// One continuous cushion around the same centreline used to draw the felt and curb.
+const CUSHION = 0.72;
+const railContact = {};
+function constrainToLane(ball, lane) {
+  pathInfoInto(lane.pts, ball.x, ball.z, railContact);
+  const penetration = railContact.dist - (lane.side - BALL_R);
+  if (penetration <= 0) return null;
+  railContact.nx = (ball.x - railContact.nearestX) / railContact.dist;
+  railContact.nz = (ball.z - railContact.nearestZ) / railContact.dist;
+  ball.x -= railContact.nx * penetration;
+  ball.z -= railContact.nz * penetration;
+  return railContact;
+}
+
 function laneWalls(ball, lane, events) {
-  const p = lane.pts, n = p.length;
-  const R = lane.side - BALL_R, E = lane.end - BALL_R;
-  // The nearest leg; past either end of the lane, the end leg carries on straight
-  let best = Infinity, nx = 0, nz = 0, ux = 0, uz = 0, beyond = 0, end = 0;
-  for (let i = 1; i < n; i++) {
-    const ax = p[i - 1].x, az = p[i - 1].z;
-    const dx = p[i].x - ax, dz = p[i].z - az, len = Math.hypot(dx, dz);
-    if (!len) continue;
-    const tx = dx / len, tz = dz / len;
-    const px = ball.x - ax, pz = ball.z - az;
-    let t = px * tx + pz * tz;
-    let over = 0, cap = 0;
-    // (the extension only reaches a little past the end rail: no further)
-    if (t < 0) { if (i === 1 && -t < E + 1.5) { over = -t; cap = -1; } else t = 0; }
-    if (t > len) { if (i === n - 1 && t - len < E + 1.5) { over = t - len; cap = 1; } else t = len; }
-    const qx = ax + tx * t, qz = az + tz * t;
-    const d = Math.hypot(ball.x - qx, ball.z - qz);
-    if (d < best) { best = d; nx = (ball.x - qx) / (d || 1); nz = (ball.z - qz) / (d || 1); ux = tx; uz = tz; beyond = over; end = cap; }
-  }
-  const bounce = (ox, oz) => {
-    const vn = ball.vx * ox + ball.vz * oz;
-    if (vn <= 0) return;
-    ball.vx -= (1 + CUSHION) * vn * ox;
-    ball.vz -= (1 + CUSHION) * vn * oz;
-    ball.side = 0;
-    if (vn > 0.4) events.push({ type: 'wall', x: ball.x, y: ball.y, z: ball.z, speed: vn });
-  };
-  // The side rails
-  let touching = false;
-  if (best > R) {
-    ball.x -= nx * (best - R); ball.z -= nz * (best - R);
-    bounce(nx, nz);
-    touching = true;
-  }
-  // The end rails, square across
-  if (end && beyond > E) {
-    const ox = ux * end, oz = uz * end;
-    ball.x -= ox * (beyond - E); ball.z -= oz * (beyond - E);
-    bounce(ox, oz);
-    touching = true;
+  const contact = constrainToLane(ball, lane);
+  if (contact) {
+    const { nx, nz } = contact;
+    const vn = ball.vx * nx + ball.vz * nz;
+    if (vn > 0) {
+      ball.vx -= (1 + CUSHION) * vn * nx;
+      ball.vz -= (1 + CUSHION) * vn * nz;
+      ball.side = 0;
+      if (vn > 0.4) events.push({ type: 'wall', x: ball.x, y: ball.y, z: ball.z, speed: vn });
+    }
   }
   // How long a slow ball has been leaning on a rail (stepRoll lets it rest)
-  ball.onRail = touching && Math.hypot(ball.vx, ball.vz) < 0.3 ? (ball.onRail || 0) + SIM_DT : 0;
+  ball.onRail = contact && Math.hypot(ball.vx, ball.vz) < 0.3 ? (ball.onRail || 0) + SIM_DT : 0;
 }
 
 function hitTrees(ball, world, events) {
@@ -371,7 +351,7 @@ function hitTrees(ball, world, events) {
   return false;
 }
 
-function stepRoll(ball, world, dt, events) {
+function stepRoll(ball, world, dt, events, lipSave) {
   const surface = world.surfaceAt(ball.x, ball.z);
   const S = SURFACES[surface] || SURFACES.rough;
   ball.surface = surface;
@@ -395,12 +375,12 @@ function stepRoll(ball, world, dt, events) {
     const CUP_CAPTURE_SPEED = CAPTURE * Math.sqrt(CUP_R / CUP_RADIUS);
     if (d < CUP_R) {
       if (!ball.cupLock) {
-        if (speed < 0.05) { holeOut(ball, world, events, false); return; }
+        if (speed < 0.05) { holeOut(ball, world, events, false, lipSave); return; }
         // Impact parameter: how far off-centre the ball's line crosses the cup
         const cross = (ball.vx * cz - ball.vz * cx) / speed;
         const off = Math.min(1, Math.abs(cross) / CUP_R);
         const limit = CUP_CAPTURE_SPEED * Math.sqrt(1 - off * off);
-        if (speed <= limit) { holeOut(ball, world, events, false); return; }
+        if (speed <= limit) { holeOut(ball, world, events, false, lipSave); return; }
         // Too hot for that much of the hole: lip out
         ball.cupLock = true;
         const turn = Math.sign(cross || 1) * (0.25 + 0.9 * off);
@@ -484,11 +464,14 @@ function stepRoll(ball, world, dt, events) {
   }
 }
 
-function holeOut(ball, world, events, dunk) {
+function holeOut(ball, world, events, dunk, lipSave = false) {
   const speed = Math.hypot(ball.vx, ball.vy, ball.vz);
+  const baseRadius = world.cup.baseRadius ?? CUP_RADIUS;
+  const radialDist = Math.hypot(ball.x - world.cup.x, ball.z - world.cup.z);
+  const edgeSave = world.cup.r > baseRadius && radialDist > baseRadius;
   ball.mode = 'holed';
   ball.vx = ball.vy = ball.vz = 0;
-  events.push({ type: 'holed', x: world.cup.x, y: ball.y, z: world.cup.z, dunk, speed });
+  events.push({ type: 'holed', x: world.cup.x, y: ball.y, z: world.cup.z, dunk, speed, edgeSave, lipSave });
 }
 
 /**

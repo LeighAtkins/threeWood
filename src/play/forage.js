@@ -37,6 +37,7 @@ const GEO = {
   small: new THREE.SphereGeometry(0.06, 8, 5, 0, Math.PI * 2, 0, Math.PI / 2),
   thin: new THREE.CylinderGeometry(0.02, 0.025, 0.2, 5),
 };
+const SHARED_GEOS = new Set(Object.values(GEO));
 const mats = new Map();
 function mat(color, glow = false) {
   const key = `${color}:${glow}`;
@@ -96,6 +97,7 @@ export function mushroomMesh(kind) {
 export class Forage {
   constructor(game) {
     this.g = game;
+    this.forageBoost = false;
     this.group = new THREE.Group();
     game.scene.add(this.group);
     this.items = [];
@@ -119,12 +121,23 @@ export class Forage {
   get total() { return Object.values(this.basket).reduce((a, b) => a + b, 0); }
 
   clear() {
-    for (const it of this.items) { this.group.remove(it.mesh); it.mark.remove(); }
+    for (const it of this.items) {
+      this.group.remove(it.mesh);
+      it.mesh.traverse((o) => {
+        if (o.isMesh && o.geometry && !SHARED_GEOS.has(o.geometry)) o.geometry.dispose();
+      });
+      it.mark.remove();
+    }
     this.items = [];
   }
 
   /** Grow this hole's mushrooms (the same ones for everyone on the course). */
-  atHole() {
+  setForageBoost(active) { this.forageBoost = Boolean(active); }
+
+  atHole(forageBoost = this.forageBoost) { this.spawn(forageBoost); }
+
+  spawn(forageBoost = this.forageBoost) {
+    this.setForageBoost(forageBoost);
     this.clear();
     const { world, round } = this.g;
     if (!round) return;
@@ -147,7 +160,7 @@ export class Forage {
       if (this.items.some((it) => Math.hypot(it.x - x, it.z - z) < 9)) continue;
       const roll = r.rng();
       // Rarer finds on the back nine, so the hunt keeps going
-      const gold = round.index >= 9 ? 0.2 : 0.1;
+      const gold = (round.index >= 9 ? 0.2 : 0.1) * (forageBoost ? 1.5 : 1);
       const kind = roll < gold ? 'golden' : roll < gold + 0.18 ? 'glowcap' : roll < gold + 0.5 ? 'shiitake' : 'shimeji';
       const id = this.items.length;
       const mesh = mushroomMesh(kind);
@@ -156,7 +169,9 @@ export class Forage {
       mesh.scale.setScalar(SIZE);
       const mark = document.createElement('div');
       mark.className = `forage-mark ${kind}`;
-      mark.innerHTML = '<i></i>';
+      const glint = document.createElement('span');
+      glint.style.cssText = 'position:absolute;left:50%;top:50%;width:6px;height:6px;transform:translate(-50%,-50%) rotate(45deg);border-radius:2px;background:#ffda91;box-shadow:0 0 7px 2px #efad5088';
+      mark.appendChild(glint);
       this.marks.appendChild(mark);
       const item = { id, kind, x, z, mesh, mark, gone: picked.includes(id), carried: false };
       mesh.visible = !item.gone;
@@ -170,9 +185,9 @@ export class Forage {
   showing(it) { return !it.gone && (it.kind !== 'glowcap' || this.g.sky.night > 0.35); }
 
   /** Mushrooms close enough to the ball to send for. */
-  near() {
+  near(forageBoost = this.forageBoost) {
     const { ball } = this.g;
-    return this.items.filter((it) => this.showing(it) && !it.carried && Math.hypot(it.x - ball.x, it.z - ball.z) < REACH);
+    return this.items.filter((it) => this.showing(it) && !it.carried && Math.hypot(it.x - ball.x, it.z - ball.z) < REACH * (forageBoost ? 1.6 : 1));
   }
 
   /** The ball has stopped: point her at the nearest mushroom. */
@@ -180,21 +195,23 @@ export class Forage {
     const near = this.near().sort((a, b) => Math.hypot(a.x - this.g.ball.x, a.z - this.g.ball.z) - Math.hypot(b.x - this.g.ball.x, b.z - this.g.ball.z));
     // (only one close enough to be in the shot: no wandering off screen)
     const it = near[0], b = this.g.ball;
-    if (this.g.dog && it && Math.hypot(it.x - b.x, it.z - b.z) < 18 && !this.g.dog.fetching) this.g.dog.sniffAt = it;
+    if (this.g.dog && it && Math.hypot(it.x - b.x, it.z - b.z) < 18 * (this.forageBoost ? 1.6 : 1) && !this.g.dog.fetching) this.g.dog.sniffAt = it;
   }
 
   /** A tap at screen (x, y): on a mushroom in reach? */
-  tapAt(x, y) {
+  tapAt(x, y) { return this.checkPickup(x, y); }
+
+  checkPickup(x, y, forageBoost = this.forageBoost) {
     if (this.g.state !== 'aim') return false;
-    for (const it of this.near()) {
+    for (const it of this.near(forageBoost)) {
       const s = this.screen(it);
       if (!s) continue;
-      if (Math.hypot(s.x - x, s.y - y) < 48) { this.pick(it); return true; }
+      if (Math.hypot(s.x - x, s.y - y) < 48) { this.pick(it, forageBoost); return true; }
     }
     return false;
   }
 
-  pick(it) {
+  pick(it, forageBoost = this.forageBoost) {
     const g = this.g;
     it.carried = true;
     g.audio.tap();
@@ -210,7 +227,10 @@ export class Forage {
       g.audio.pop?.();
       g.hud.callout(`+1 ${KINDS[it.kind].name.toUpperCase()}`, KINDS[it.kind].rare || KINDS[it.kind].glow ? 'gold small' : 'small');
       g.net.happen({ k: 'shroom', v: ['shimeji', 'shiitake', 'glowcap', 'golden'].indexOf(it.kind) });
+      const stars = KINDS[it.kind].rare ? 100 : 50;
+      g.award(KINDS[it.kind].name, stars * (forageBoost ? 1.5 : 1), true);
       g.earn('forage');
+      g.saveRoundProgress();
       this.paintChip(true);
     };
     if (g.dog?.friend) g.dog.fetch(it, done); else done();
@@ -234,20 +254,26 @@ export class Forage {
     if (bump) { this.chip.classList.remove('bump'); void this.chip.offsetWidth; this.chip.classList.add('bump'); }
   }
 
-  update(dt) {
+  update(dt, forageBoost = this.forageBoost) {
+    this.setForageBoost(forageBoost);
     const g = this.g;
     const live = g.round && ['aim', 'swing', 'flight', 'settle'].includes(g.state);
     this.group.visible = !!live;
     this.chip.classList.toggle('hidden', !live || !this.total);
     const canPick = g.state === 'aim';
-    const near = canPick ? new Set(this.near()) : null;
     for (const it of this.items) {
       const show = live && this.showing(it);
       if (!it.carried) it.mesh.visible = !!show;
       // A gentle sway, so they catch the eye
       if (show) it.mesh.rotation.z = Math.sin(g.time * 1.6 + it.id) * 0.05;
       let s = null;
-      if (near?.has(it)) s = this.screen(it);
+      if (show && canPick && !it.carried) {
+        const distance = Math.hypot(it.x - g.ball.x, it.z - g.ball.z);
+        if (distance < 28) {
+          s = this.screen(it);
+          it.mark.style.opacity = 0.85 * (1 - THREE.MathUtils.smoothstep(distance, 12, 28));
+        }
+      }
       it.mark.style.display = s ? 'block' : 'none';
       if (s) it.mark.style.transform = `translate(${s.x}px, ${s.y}px) translate(-50%, -50%)`;
     }

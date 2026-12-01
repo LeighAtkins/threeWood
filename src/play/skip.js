@@ -79,7 +79,7 @@ export class Skip {
     this.btn.className = 'skip-btn hidden';
     this.btn.innerHTML = '<svg viewBox="0 0 24 24"><ellipse cx="12" cy="14" rx="9" ry="5" fill="#b9bcc2" stroke="#12261a" stroke-width="1.8"/><path d="M5 10q3-3 6 0M13 8q3-3 6 0" fill="none" stroke="#5fb3e6" stroke-width="1.8" stroke-linecap="round"/></svg><span>SKIP STONES</span>';
     onPress(this.btn, 'button', () => this.open());
-    game.hud.root.insertBefore(this.btn, game.hud.layer);
+    game.hud.placeCourseAction(this.btn);
     this.ui = document.createElement('div');
     this.ui.className = 'skip-ui hidden';
     this.ui.innerHTML = `<div class="skip-count"></div><div class="skip-cue">${glyph('release')}<span>FLICK UP TO THROW</span></div><div class="skip-best"></div><button class="btn ghost" data-a="back">‹ BACK TO MY BALL</button>`;
@@ -153,7 +153,7 @@ export class Skip {
     }
     const show = can && !!this.nearby;
     // The first pond of a round says hello
-    if (show && this.btn.classList.contains('hidden') && g.round && !g.round.skipSeen) {
+    if (show && !g.world.lane && this.btn.classList.contains('hidden') && g.round && !g.round.skipSeen) {
       g.round.skipSeen = true;
       if (!(g.camp.stats.skipThrows > 0)) g.hud.callout('A POND! SKIP SOME STONES?', 'small');
     }

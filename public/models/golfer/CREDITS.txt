@@ -1,0 +1,13 @@
+ThreeWood playable golfer
+
+Adapted from Blender-chan by Amarillo, freely released public CC0 version:
+https://amarilloarts.itch.io/blender-chan
+CC0 1.0 Universal: https://creativecommons.org/publicdomain/zero/1.0/
+
+Custom golf wardrobe, shoes, ponytail, face and hand sculpt, facial expressions,
+contact-corrected motion and game integration by the ThreeWood project.
+
+Walk foundation: CMU Graphics Lab motion capture database, capture 07_01.
+http://mocap.cs.cmu.edu/
+Funded by NSF EIA-0196217. BVH conversion by Bruce Hahne.
+Original source and supplied usage terms retained in art/character-study/source/.

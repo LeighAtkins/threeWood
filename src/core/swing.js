@@ -18,13 +18,13 @@
 export const SWING = {
   POWER_SPEED: 72,      // marker units/s on the way up (0 -> 100 in ~1.4s)
   ACCURACY_SPEED: 95,   // marker units/s at the top of the return sweep...
-  EASE: 0.5,            // ...slowing to this fraction as it nears the line
+  EASE: 0.30,            // ...slowing to this fraction as it nears the line
   TOP_HOLD: 0.5,        // seconds the marker rests at 100 before the return sweep
   LINE: 8,              // strike line value on the return sweep
   WINDOW: 45,           // units of marker travel mapped to timing -1..+1
   FLOOR: 8 - 45,        // = -37: the marker stops here and waits for the tap
   LATE_CAP: 0.65,       // a tap after the marker has stopped is this late, no worse
-  // Grade thresholds on |timing| (0..1). Pure is still a skill window (~±65ms).
+  // Grade thresholds on absolute timing after applying the run modifiers.
   PURE_MAX: 0.14,
   GOOD_MAX: 0.4,
   POOR_MAX: 0.7,
@@ -60,7 +60,7 @@ export function swingClick(swing) {
   if (swing.phase === 'accuracy') {
     // Past the line and off the end is late, but never the worst possible:
     // the marker waited for you, so the shot is still yours
-    const timing = Math.max(-SWING.LATE_CAP, timingFromMarker(swing.marker));
+    const timing = strikeTimingFromMarker(swing.marker);
     swing.phase = 'idle';
     return { type: 'strike', timing };
   }
@@ -75,24 +75,59 @@ export function swingClick(swing) {
  * Returns the same event shapes as swingClick, or null while sweeping.
  */
 export function swingStep(swing, dt) {
+  let event = null;
   if (swing.phase === 'power') {
-    if (swing.marker >= 100) {
-      swing.marker = 100;
-      swing.hold += dt;
-      if (swing.hold >= SWING.TOP_HOLD) {
-        swing.power = 100;
-        swing.phase = 'accuracy';
-        return { type: 'powerLocked', power: 100, auto: true };
-      }
-    } else {
-      swing.marker = Math.min(100, swing.marker + SWING.POWER_SPEED * dt);
-    }
-  } else if (swing.phase === 'accuracy') {
-    const near = Math.min(1, Math.abs(swing.marker - SWING.LINE) / 60);
-    swing.marker -= SWING.ACCURACY_SPEED * (SWING.EASE + (1 - SWING.EASE) * near) * dt;
-    if (swing.marker <= SWING.FLOOR) swing.marker = SWING.FLOOR;
+    const toTop = (100 - swing.marker) / SWING.POWER_SPEED;
+    swing.marker = Math.min(100, swing.marker + SWING.POWER_SPEED * dt);
+    if (dt < toTop) return null;
+    const remaining = Math.max(0, SWING.TOP_HOLD - swing.hold);
+    dt -= toTop;
+    swing.hold += Math.min(remaining, dt);
+    if (dt < remaining) return null;
+    dt -= remaining;
+    swing.power = 100;
+    swing.phase = 'accuracy';
+    event = { type: 'powerLocked', power: 100, auto: true };
   }
-  return null;
+  if (swing.phase === 'accuracy') {
+    swing.marker = Math.max(SWING.FLOOR, markerAfter(swing.marker, dt));
+  }
+  return event;
+}
+
+// Express distance from the line in seconds of travel. This integrates the
+// eased return speed exactly, even when a frame crosses the strike line.
+const outerSlope = SWING.ACCURACY_SPEED * 0.5 / 60;
+const band = SWING.GOOD_MAX * SWING.WINDOW;
+const bandSpeed = SWING.ACCURACY_SPEED * 0.5 + outerSlope * band;
+const lineSpeed = SWING.ACCURACY_SPEED * SWING.EASE;
+const innerSlope = (bandSpeed - lineSpeed) / band;
+const bandTime = Math.log(bandSpeed / lineSpeed) / innerSlope;
+const edgeTime = bandTime + Math.log(SWING.ACCURACY_SPEED / bandSpeed) / outerSlope;
+
+function markerAfter(marker, seconds) {
+  const distance = marker - SWING.LINE;
+  const d = Math.abs(distance);
+  let travel;
+  if (d <= band) travel = Math.log1p(d * innerSlope / lineSpeed) / innerSlope;
+  else if (d <= 60) travel = bandTime + Math.log1p((d - band) * outerSlope / bandSpeed) / outerSlope;
+  else travel = edgeTime + (d - 60) / SWING.ACCURACY_SPEED;
+
+  const next = Math.sign(distance) * travel - seconds;
+  const t = Math.abs(next);
+  let nextDistance;
+  if (t <= bandTime) nextDistance = lineSpeed * Math.expm1(t * innerSlope) / innerSlope;
+  else if (t <= edgeTime) nextDistance = band + bandSpeed * Math.expm1((t - bandTime) * outerSlope) / outerSlope;
+  else nextDistance = 60 + (t - edgeTime) * SWING.ACCURACY_SPEED;
+  return SWING.LINE + Math.sign(next) * nextDistance;
+}
+
+export function strikeTimingFromMarker(marker) {
+  return Math.max(-SWING.LATE_CAP, timingFromMarker(marker));
+}
+
+export function strikeInGoodWindow(marker, tightness) {
+  return Math.abs(strikeTimingFromMarker(marker) * tightness) <= SWING.GOOD_MAX;
 }
 
 /** Signed timing error from a marker stop: + early (pull side), - late (push). */
@@ -165,7 +200,10 @@ export function strikeFromTiming(timing, loft, rng) {
 /** Short HUD label for a strike, e.g. "PURE", "PULL · THIN", "PUSH". */
 export function describeStrike(strike) {
   if (strike.grade === 'pure') return 'PURE!';
-  const shape = strike.early ? 'PULL' : 'PUSH';
+  if (!strike.sidespinAdd) return 'ON LINE';
+  const shape = strike.grade === 'good'
+    ? (strike.early ? 'PULL' : 'PUSH')
+    : (strike.early ? 'HOOK LEFT' : 'SLICE RIGHT');
   const parts = [];
   if (strike.grade === 'terrible') parts.push('BIG');
   parts.push(shape);

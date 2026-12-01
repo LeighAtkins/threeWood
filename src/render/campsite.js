@@ -9,6 +9,31 @@ import * as THREE from 'three';
 const UP = new THREE.Vector3(0, 1, 0);
 const _a = new THREE.Vector3();
 
+// Sample the floor under the props as well as the outer edge of camp.
+const footprint = [[0, 0], [1.75, -2.35], [.5, -1.35], [-1.25, -.15], [1.3, .3], [1, -.55]];
+for (let i = 0; i < 8; i++) {
+  const angle = i * Math.PI / 4;
+  footprint.push([3.5 * Math.cos(angle), 3.5 * Math.sin(angle)]);
+}
+// Include the back corners of the tent beyond the circular footprint.
+footprint.push([1, -3.7], [3.2, -2.95]);
+const excluded = new Set(['water', 'lava', 'green', 'bunker']);
+
+export function campsiteYaw(cup, x, z) {
+  return Math.atan2(cup.x - x, cup.z - z);
+}
+
+export function fitsCampsite(world, x, z) {
+  const yaw = campsiteYaw(world.cup, x, z), c = Math.cos(yaw), s = Math.sin(yaw);
+  const floor = world.heightAt(x, z);
+  return footprint.every(([dx, dz]) => {
+    const px = x + dx * c + dz * s, pz = z - dx * s + dz * c;
+    const height = world.heightAt(px, pz);
+    return !excluded.has(world.surfaceAt(px, pz)) && Math.abs(height - floor) <= .18 &&
+      !(world.waterLevelAt?.(px, pz) > height);
+  });
+}
+
 export function buildCampsite() {
   const group = new THREE.Group();
   const lam = (color, opts) => new THREE.MeshLambertMaterial({ color, flatShading: true, ...opts });
@@ -87,9 +112,12 @@ export function buildCampsite() {
   group.add(tent);
 
   // ---- A log to sit on, on the left: bark round the side, rings on the ends -------------
-  const log = add(group, new THREE.CylinderGeometry(0.21, 0.23, 1.2, 9), [bark, cut, cut]);
-  log.rotation.set(0, 0.5, Math.PI / 2);
-  log.position.set(-1.25, 0.2, -0.15);
+  // At gameplay scale the seated Golfer's rear skirt hem is 0.609 m above her soles.
+  const radius = 0.609 / 2, seatYaw = 1.05;
+  const log = add(group, new THREE.CylinderGeometry(radius, radius, 1.2, 12), [bark, cut, cut]);
+  log.rotation.set(0, seatYaw, Math.PI / 2);
+  log.position.set(-1.25, radius, -0.15);
+  log.name = 'seatLog';
   log.receiveShadow = true;
   const knot = add(log, new THREE.CylinderGeometry(0.035, 0.05, 0.12, 5), bark, 0.2, 0.25, 0.08);
   knot.rotation.z = -1.1;
@@ -166,7 +194,7 @@ export function buildCampsite() {
   add(mug, new THREE.CircleGeometry(0.045, 10).rotateX(-Math.PI / 2), lam(0x6a3e22), 0, 0.045, 0);
 
   /** Where a camper sits on the log, and which way they face (model +z yaw), in group space. */
-  group.userData.seat = { x: -1.2, z: -0.1, yaw: 1.05, y: 0.4 };
+  group.userData.seat = { x: log.position.x, z: log.position.z, yaw: seatYaw, y: log.position.y + radius };
   group.userData.stand = { x: -0.8, z: 0.85, yaw: 0.45 };
   return group;
 }

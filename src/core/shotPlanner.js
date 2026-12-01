@@ -54,6 +54,7 @@ export function previewShot(world, ball, launch) {
   return {
     points: run.points, landX, landY, landZ, landed,
     roll: out.points, restX: b.x, restZ: b.z, water: b.mode === 'water' || b.mode === 'lost',
+    restSurface: b.mode === 'lost' ? 'out of bounds' : b.mode === 'water' ? 'water' : world.surfaceAt(b.x, b.z),
     blocked: run.events.some((e) => e.type === 'tree'),
   };
 }

@@ -7,9 +7,6 @@
  * mushrooms, begs at the grill and curls up by the campfire. Tap her any time
  * for a pat.
  *
- * Nothing she does changes a score. She is there to make the dead time
- * between shots — the walk, the wait for a friend — feel like company.
- *
  * This file is the model (cel shaded like the campers, faces +z, about 0.55
  * model units tall) and the brain, which reads the game's state each frame.
  */
@@ -32,12 +29,41 @@ const COAT = 0xd8873a, CREAM = 0xfff0d4, DARK = 0x2a1d17, COLLAR = 0xd2463c;
 export const DOG_NAME = 'Kuri';
 const SCALE = 1.45;
 
+const ranks = ['Trail Pal', 'Good Girl', 'Caddie Pup', 'Best Friend', 'Golden Shiba'];
+const thresholds = [0, 20, 60, 120, 200];
+
+function bone(material) {
+  const group = new THREE.Group();
+  const shaft = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.07, 0.07), material);
+  group.add(shaft);
+  for (const x of [-0.11, 0.11]) {
+    for (const y of [-0.035, 0.035]) {
+      const knob = new THREE.Mesh(new THREE.SphereGeometry(0.055, 8, 6), material);
+      knob.position.set(x, y, 0);
+      group.add(knob);
+    }
+  }
+  bakeStatic(group);
+  return group.children[0];
+}
+
+function release(root) {
+  root.removeFromParent();
+  const materials = new Set();
+  root.traverse(o => {
+    if (!o.isMesh) return;
+    o.geometry.dispose();
+    if (!o.material.userData.shared) materials.add(o.material);
+  });
+  for (const material of materials) material.dispose();
+}
+
 /** The model and its procedural poses. */
 export class DogModel {
   constructor() {
     this.group = new THREE.Group();
     this.t = Math.random() * 10;
-    this.p = { sit: 0, lie: 0, run: 0, hop: 0, sniff: 0, beg: 0, sad: 0, wag: 1, pant: 0 };
+    this.p = { sit: 0, lie: 0, run: 0, hop: 0, sniff: 0, beg: 0, sad: 0, wag: 1, pant: 0, pet: 0, munch: 0, alert: 0 };
     this.want = { ...this.p };
     this.build();
   }
@@ -71,32 +97,50 @@ export class DogModel {
     this.head = head;
     head.add(mesh(sph(1, 14, 10), coat, 0, 0, 0, 0.135, 0.125, 0.13));
     head.add(mesh(sph(1), cream, 0, -0.045, 0.085, 0.085, 0.06, 0.085));   // muzzle
+    this.eyes = new THREE.Group();
+    this.smileEyes = new THREE.Group();
+    head.add(this.eyes, this.smileEyes);
     for (const s of [-1, 1]) {
+      const tuft = mesh(sph(1), cream, s * 0.096, -0.032, 0.045, 0.064, 0.031, 0.058);
+      tuft.rotation.z = s * 0.35;
+      head.add(tuft);
+      const ruff = mesh(sph(1), cream, s * 0.062, 0.018, 0.307, 0.067, 0.108, 0.065);
+      ruff.rotation.z = -s * 0.32;
+      this.body.add(ruff);
+      const arc = mesh(new THREE.TorusGeometry(0.017, 0.004, 5, 8, Math.PI), dark, s * 0.05, 0.022, 0.131);
+      this.smileEyes.add(arc);
       head.add(mesh(sph(1), cream, s * 0.075, -0.035, 0.05, 0.06, 0.05, 0.05)); // cheeks
       head.add(mesh(sph(1), cream, s * 0.045, 0.06, 0.1, 0.022, 0.014, 0.012)); // brows
       const eye = mesh(sph(0.021, 8, 6), dark, s * 0.05, 0.022, 0.112);
       eye.scale.y = 1.15;
-      head.add(eye);
+      this.eyes.add(eye);
       const glint = mesh(sph(0.007, 6, 4), new THREE.MeshBasicMaterial({ color: 0xffffff }), s * 0.045 + 0.004, 0.032, 0.13);
-      head.add(glint);
+      this.eyes.add(glint);
       // Ears: three-sided cones, cream inside
       const ear = new THREE.Group();
       ear.position.set(s * 0.072, 0.1, -0.01);
       ear.rotation.set(-0.15, 0, -s * 0.28);
       ear.add(mesh(new THREE.ConeGeometry(0.052, 0.1, 3), coat, 0, 0.04, 0));
-      const inner = mesh(new THREE.ConeGeometry(0.03, 0.07, 3), cream, 0, 0.035, 0.016);
+      const inner = mesh(new THREE.ConeGeometry(0.03, 0.07, 3), toon(0xf1a59c), 0, 0.035, 0.016);
       ear.add(inner);
       head.add(ear);
       (this.ears ||= []).push(ear);
     }
-    head.add(mesh(sph(0.022, 8, 6), dark, 0, -0.02, 0.17, 1.2, 0.85, 1)); // nose
+    head.add(mesh(sph(0.022, 8, 6), new THREE.MeshStandardMaterial({ color: DARK, roughness: 0.22 }), 0, -0.02, 0.17, 1.2, 0.85, 1)); // nose
+    head.add(mesh(sph(1), dark, 0, -0.075, 0.122, 0.045, 0.021, 0.037));
     this.tongue = mesh(sph(1), new THREE.MeshBasicMaterial({ color: 0xf07a8a }), 0, -0.085, 0.13, 0.025, 0.012, 0.035);
     head.add(this.tongue);
+    this.mouth = new THREE.Group();
+    this.mouth.position.set(0, -0.075, 0.155);
+    head.add(this.mouth);
     // Red collar with a little bell
     const collar = mesh(new THREE.TorusGeometry(0.085, 0.017, 6, 16), toon(COLLAR), 0, 0.02, 0.02);
     collar.rotation.x = Math.PI / 2 - 0.5;
     this.neck.add(collar);
-    this.neck.add(mesh(sph(0.022, 8, 6), toon(0xf2c94c), 0, -0.04, 0.09));
+    const tag = bone(toon(0xffcf58));
+    tag.scale.setScalar(0.22);
+    tag.position.set(0.018, -0.061, 0.123);
+    this.neck.add(tag);
 
     // Legs: pivots at the shoulders and hips, cream socks
     this.legs = [];
@@ -118,13 +162,23 @@ export class DogModel {
     this.tail = new THREE.Group();
     this.tail.position.set(0, 0.12, -0.08);
     this.body.add(this.tail);
-    const curl = mesh(new THREE.TorusGeometry(0.06, 0.03, 6, 12, Math.PI * 1.6), coat, 0, 0.05, 0);
-    curl.rotation.set(0, Math.PI / 2, 0.6);
-    this.tail.add(curl);
-    this.tail.add(mesh(sph(0.03, 8, 6), cream, 0, 0.1, 0.03));
+    const points = [];
+    for (let i = 0; i <= 32; i++) {
+      const u = i / 32, angle = u * Math.PI * 3.65, radius = 0.084 - 0.054 * u;
+      points.push(new THREE.Vector3(u * 0.054, 0.095 - Math.cos(angle) * radius, -Math.sin(angle) * radius));
+    }
+    for (const [curve, mat, radius] of [[points.slice(0, 24), coat, 0.039], [points.slice(23), cream, 0.031]]) {
+      this.tail.add(mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(curve), curve.length, radius, 8, false), mat));
+    }
+    const tip = points.at(-1);
+    this.tail.add(mesh(sph(0.031), cream, tip.x, tip.y, tip.z));
 
     unifyMaterials(this.group);
-    bakeStatic(this.group, new Set([this.tongue])); // one mesh per material per part
+    bakeStatic(this.group, new Set([this.tongue]));
+    this.bandana = toon(COLLAR);
+    const scarf = mesh(new THREE.ConeGeometry(0.107, 0.126, 3), this.bandana, 0, -0.014, 0.096, 1, 1, 0.38);
+    scarf.rotation.z = Math.PI;
+    this.neck.add(scarf);
     this.mats = [];
     this.group.traverse((o) => { if (o.isMesh && o.material.isMeshToonMaterial && !this.mats.includes(o.material)) this.mats.push(o.material); });
     this.group.scale.setScalar(SCALE);
@@ -138,12 +192,16 @@ export class DogModel {
    * pose: stand | run | sit | lie | hop | sniff | beg | sad
    * speed: how fast she is moving (for the gait)
    */
-  update(dt, pose, speed = 0) {
+  update(dt, pose, speed = 0, asleep = false) {
     this.t += dt;
     const w = this.want;
     for (const k of Object.keys(w)) w[k] = 0;
     w.wag = 1;
-    if (pose === 'run') { w.run = 1; w.pant = 1; }
+    if (pose === 'pet') { w.pet = 1; w.sit = 1; w.wag = 2; w.pant = 1; }
+    else if (pose === 'watchTreat') { w.alert = 1; w.sit = 1; w.wag = 1.8; }
+    else if (pose === 'munch') { w.munch = 1; w.sit = 1; w.pant = 1; }
+    else if (pose === 'chaseTreat') { w.alert = 1; w.run = speed > 0 ? 1 : 0; w.wag = 1.7; }
+    else if (pose === 'run') { w.run = 1; w.pant = 1; }
     else if (pose === 'sit') w.sit = 1;
     else if (pose === 'lie') { w.lie = 1; w.wag = 0.25; }
     else if (pose === 'hop') { w.hop = 1; w.pant = 1; w.wag = 2; }
@@ -160,27 +218,33 @@ export class DogModel {
       const pair = i === 0 || i === 3 ? 1 : -1;
       let rx = stride * pair;
       if (leg.userData.front) {
-        rx += p.sit * 0.45 + p.lie * -1.35 - p.beg * 1.2 + Math.sin(t * 8) * 0.15 * p.beg;
+        rx += pair * Math.sin(t * 19) * 0.32 * p.pet + p.sit * 0.45 + p.lie * -1.2 - p.beg * 1.2 + Math.sin(t * 8) * 0.15 * p.beg;
       } else {
-        rx += p.sit * -1.25 + p.lie * -1.45;
+        rx += p.sit * -0.58 + p.lie * -1.2;
       }
       leg.rotation.x = rx;
+      leg.position.y = -0.02 - (leg.userData.front ? 0 : 0.015 * p.sniff);
     });
     // Body: rear down to sit, flat to lie, a bounce when running or hopping
     const hop = Math.abs(Math.sin(t * 7)) * 0.12 * p.hop;
     const bob = Math.abs(Math.sin(t * (10 + Math.min(10, speed)))) * 0.025 * p.run;
     this.body.rotation.x = -0.45 * p.sit - 0.15 * p.beg + 0.06 * p.sniff;
-    this.body.position.y = 0.27 - 0.115 * p.sit - 0.165 * p.lie + hop + bob; // seated: haunches on the grass
+    this.body.position.y = 0.275 - 0.12 * p.sit - 0.141 * p.lie + 0.016 * p.sniff + hop + bob; // seated: haunches on the grass
     this.body.position.z = -0.13 + 0.02 * p.lie;
     // Head: down to sniff, low when sad, a tilt now and then
     const tilt = Math.sin(t * 0.7) > 0.85 ? 0.3 : 0;
     this.neck.rotation.x = 0.45 * p.sit + 0.6 * p.sniff + 0.35 * p.sad - 0.1 * p.lie + Math.sin(t * 9) * 0.05 * p.sniff;
     this.head.rotation.z += ((tilt * (1 - p.run)) - this.head.rotation.z) * k * 0.5;
-    this.head.rotation.x = -0.2 * p.lie;
-    for (const [i, ear] of this.ears.entries()) ear.rotation.x = -0.15 - 0.55 * p.sad + 0.25 * p.run - Math.sin(t * 3 + i) * 0.04;
+    this.head.rotation.x = -0.23 * p.alert - 0.2 * p.lie + Math.sin(t * 16) * 0.18 * p.munch;
+    this.neck.rotation.z = p.pet * 0.28;
+    this.body.position.y += Math.abs(Math.sin(t * 9)) * 0.028 * p.pet;
+    this.smileEyes.visible = asleep || p.pet > 0.4 || t % 3.7 < 0.13;
+    this.eyes.visible = !this.smileEyes.visible;
+    for (const [i, ear] of this.ears.entries()) ear.rotation.x = -0.15 - 1.05 * p.pet + 0.38 * p.alert - 0.55 * p.sad + 0.25 * p.run - Math.sin(t * 3 + i) * 0.04;
     this.tongue.visible = p.pant > 0.4;
     this.tongue.position.y = -0.085 - Math.sin(t * 12) * 0.006;
-    this.tail.rotation.y = Math.sin(t * 16) * 0.55 * p.wag;
+    this.wagPhase = ((this.wagPhase || 0) + dt * (7 + 7 * p.wag)) % (2 * Math.PI);
+    this.tail.rotation.y = Math.sin(this.wagPhase) * 0.55 * p.wag;
     this.tail.rotation.x = -0.5 * p.sad;
   }
 }
@@ -195,9 +259,26 @@ export class Dog {
     this.model = new DogModel();
     this.group = this.model.group;
     this.group.visible = false;
-    game.scene.add(this.group);
+    const shadowMaterial = new THREE.ShaderMaterial({
+      transparent: true, depthWrite: false,
+      uniforms: { opacity: { value: 0.54 } },
+      vertexShader: 'varying vec2 disc; void main(){ disc = uv * 2.0 - 1.0; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+      fragmentShader: 'varying vec2 disc; uniform float opacity; void main(){ gl_FragColor = vec4(0.06, 0.045, 0.03, opacity * (1.0 - smoothstep(0.15, 1.0, length(disc)))); }',
+    });
+    this.shadow = new THREE.Mesh(new THREE.PlaneGeometry(0.7, 1.05), shadowMaterial);
+    this.shadow.rotation.order = 'YXZ';
+    this.shadow.rotation.x = -Math.PI / 2;
+    this.shadow.visible = false;
+    game.scene.add(this.group, this.shadow);
     this.pos = new THREE.Vector3();
     this.target = null;
+    this.state = 'idle';
+    this.action = null;
+    this.effects = [];
+    this.happyTimer = 0;
+    this.rewardHold = 0;
+    this.bondXp = Math.max(0, Number(game.camp?.stats?.dogBondXp) || 0);
+    this.remainingHoles = 0;
     this.pose = 'sit';
     this.mood = null;     // { pose, t } — a reaction that overrides for a moment
     this.asleep = false;  // waiting on the tee to be found
@@ -227,6 +308,7 @@ export class Dog {
   /** A new hole: she comes along, or (hole two, first time) is asleep by the tee. */
   atHole() {
     const { world, round } = this.g;
+    this.endInteraction();
     this.fetching = null;
     this.sniffAt = null;
     this.mood = null;
@@ -237,11 +319,25 @@ export class Dog {
     const { tee, cup } = world;
     const d = Math.hypot(cup.x - tee.x, cup.z - tee.z) || 1;
     const fx = (cup.x - tee.x) / d, fz = (cup.z - tee.z) / d;
-    // Off to the left of the tee, in view of the first shot
-    const x = tee.x + fx * 3.5 - fz * 2.6, z = tee.z + fz * 3.5 + fx * 2.6;
+    const portrait = this.g.camera?.aspect < .78;
+    const side = portrait ? 1.3 : 2.6, ahead = portrait ? 2.4 : 3.5;
+    this.roamSide = 1;
+    const x = tee.x + fx * ahead - fz * side, z = tee.z + fz * ahead + fx * side;
     this.pos.set(x, world.heightAt(x, z), z);
+    if (portrait && ['water', 'lava'].includes(world.surfaceAt(x, z))) {
+      this.pos.set(tee.x, world.heightAt(tee.x, tee.z), tee.z);
+      for (const along of [1.9, 3, 1.5, 3.6]) {
+        const px = tee.x + fx * along - fz * side, pz = tee.z + fz * along + fx * side;
+        if (['water', 'lava'].includes(world.surfaceAt(px, pz))) continue;
+        this.pos.set(px, world.heightAt(px, pz), pz);
+        break;
+      }
+    }
+    this.safeTeeSpot = this.pos.clone();
+    this.returningToTee = false;
     this.group.rotation.y = Math.atan2(-fx, -fz) + 0.6;
-    this.placed = this.friend || this.asleep;
+    this.group.position.copy(this.pos);
+    this.group.visible = this.placed = this.friend || this.asleep;
     this.say(this.asleep ? 'z z z' : null);
   }
 
@@ -294,34 +390,263 @@ export class Dog {
   /** Where her head is on screen, or null if off screen. */
   screenPos() {
     const v = this._v.set(this.pos.x, this.pos.y + 0.75, this.pos.z).project(this.g.camera);
-    if (v.z > 1 || Math.abs(v.x) > 1.1 || Math.abs(v.y) > 1.1) return null;
+    if (Math.abs(v.z) > 1 || Math.abs(v.x) > 1 || Math.abs(v.y) > 1) return null;
     return { x: (v.x * 0.5 + 0.5) * window.innerWidth, y: (-v.y * 0.5 + 0.5) * window.innerHeight };
   }
 
   /** A tap at screen (x, y): was it on her? Then pat her. */
   tapAt(x, y) {
     const s = this.group.visible ? this.screenPos() : null;
-    const dist = this.g.camera.position.distanceTo(this.pos);
-    const r = Math.max(46, Math.min(120, 380 / Math.max(1, dist)));
     const onDog = s ? Math.hypot(s.x - x, s.y + 20 - y) : Infinity;
     // A stick at her feet and her head are close on screen: the nearer wins
     const st = this.stick.phase === 'ground' ? this.stickScreen() : null;
     const onStick = st ? Math.hypot(st.x - x, st.y - y) : Infinity;
     if (onStick < onDog && this.tapStick(x, y)) return true;
-    if (onDog > r) return this.tapStick(x, y);
+    let hit = false;
+    if (this.group.visible && this.g.camera?.projectionMatrix && typeof window !== 'undefined' && window.innerWidth > 0 && window.innerHeight > 0) {
+      this._ray ||= new THREE.Raycaster();
+      this._ndc ||= new THREE.Vector2();
+      this._ndc.set((x / window.innerWidth) * 2 - 1, -(y / window.innerHeight) * 2 + 1);
+      this._ray.setFromCamera(this._ndc, this.g.camera);
+      hit = this.hitTestRay(this._ray);
+    } else if (s) {
+      const dist = this.g.camera.position.distanceTo(this.pos);
+      const r = Math.max(46, Math.min(120, 380 / Math.max(1, dist)));
+      hit = onDog <= r;
+    }
+    if (!hit) return this.tapStick(x, y);
     if (this.asleep) { this.befriend(); return true; }
     if (this.stick.phase === 'tug') { this.stick.taps += 1; this.react('hop', 0.25); this.g.audio.tap(); return true; }
-    this.react('hop', 1.1);
-    this.hearts(3);
-    this.g.audio.yip?.();
-    this.g.earn('pets');
+    if (typeof this.g.petDog === 'function') this.g.petDog();
+    else this.pet();
     return true;
+  }
+
+  isHappy() { return this.happyTimer > 0; }
+
+  get bondLevel() { return thresholds.filter(xp => this.bondXp >= xp).length; }
+
+  getBondState() {
+    return { bondXp: this.bondXp, bondLevel: this.bondLevel, label: ranks[this.bondLevel - 1],
+      happyTimer: this.happyTimer, mood: this.happyTimer > 0 ? 'happy' : this.mood?.pose || 'calm' };
+  }
+
+  rewardBond(xp, callbacks) {
+    const before = this.bondLevel;
+    this.bondXp += xp;
+    this.happyTimer = 8;
+    (this.g.camp.stats ||= {}).dogBondXp = this.bondXp;
+    this.g.saveCamp?.();
+    if (this.bondLevel > before) callbacks.onBondUp?.(this.getBondState());
+  }
+
+  getTreatBuff() {
+    const active = this.remainingHoles > 0;
+    return { active, label: 'Happy Kuri', starBonusMul: active ? 1.25 : 1,
+      forageBoost: active, luckyCupMul: active ? 1.08 : 1, remainingHoles: this.remainingHoles };
+  }
+
+  consumeHoleBuff() {
+    this.remainingHoles = 0;
+    return this.getTreatBuff();
+  }
+
+  setBandana(hex) { this.model.bandana.color.set(hex); }
+
+  hitTestRay(raycaster) {
+    if (!this.group.visible) return false;
+    this.group.updateWorldMatrix(true, true);
+    return raycaster.intersectObject(this.group, true).some(hit => hit.object.visible && hit.object.parent.visible);
+  }
+
+  endInteraction(completed = false) {
+    const cancelled = !completed && (this.state === 'chaseTreat' || this.state === 'eatTreat') && this.action?.callbacks?.onCancel;
+    if (this.action?.biscuit) release(this.action.biscuit);
+    this.action = null;
+    this.state = 'idle';
+    this.rewardHold = completed ? 4.5 : 0;
+    if (cancelled) cancelled();
+  }
+
+  canInteract() { return this.friend && this.placed && !this.asleep && !this.fetching && this.state === 'idle'; }
+
+  pet(callbacks = {}) { return this.startPetting(this.g.camper.group.position, callbacks); }
+
+  startPetting(camperPos, callbacks = {}) {
+    if (!this.canInteract()) return false;
+    this.dropStick();
+    const a = this.g.camper.group.rotation.y;
+    const spot = this.teeRewardSpot() ?? { x: camperPos.x + Math.sin(a) * 0.85, z: camperPos.z + Math.cos(a) * 0.85 };
+    this.action = { callbacks, ...spot, t: 0, emitted: 0 };
+    this.state = 'approachPet';
+    return true;
+  }
+
+  bark(callbacks) {
+    if (callbacks.onBark) callbacks.onBark(this.pos.clone());
+    else this.g.audio.yip?.();
+  }
+
+  // A unit vector is a direction; { target: point } unambiguously names any world point.
+  giveTreat(origin, dirOrTarget, callbacks = {}) {
+    if (!this.canInteract()) return false;
+    this.dropStick();
+    const point = dirOrTarget?.target || dirOrTarget || this.pos;
+    let x = point.x, z = point.z;
+    if (dirOrTarget && !dirOrTarget.target && Math.abs(Math.hypot(x, point.y || 0, z) - 1) < 0.001) {
+      if (this.g.onTee && this.g.state === 'aim' && this.safeTeeSpot) {
+        ({ x, z } = this.safeTeeSpot);
+      } else {
+        x = origin.x + 3 * x; z = origin.z + 3 * z;
+      }
+    }
+    const biscuit = bone(toon(0xd69b56));
+    biscuit.position.set(origin.x, Math.max(origin.y ?? 0, this.g.world.heightAt(origin.x, origin.z) + 0.7), origin.z);
+    this.g.scene.add(biscuit);
+    this.action = { callbacks, biscuit, origin: biscuit.position.clone(), x, z, t: 0, emitted: 0 };
+    this.state = 'chaseTreat';
+    this.bark(callbacks);
+    return true;
+  }
+
+  emitFeedback(heart, callbacks) {
+    const origin = this.model.head.localToWorld(new THREE.Vector3(0, heart ? 0.22 : -0.065, 0.16));
+    const callback = heart ? callbacks.onHeart : callbacks.onTreatCrumbs;
+    if (callback) { callback(origin); return; }
+    const shape = new THREE.Shape();
+    if (heart) {
+      shape.moveTo(0, -0.08);
+      shape.bezierCurveTo(-0.19, 0.05, -0.07, 0.15, 0, 0.065);
+      shape.bezierCurveTo(0.07, 0.15, 0.19, 0.05, 0, -0.08);
+    }
+    for (let i = 0; i < (heart ? 3 : 4); i++) {
+      const geo = heart ? new THREE.ShapeGeometry(shape, 6) : new THREE.IcosahedronGeometry(0.023);
+      const mesh = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color: heart ? 0xff779d : 0xe3b473, side: THREE.DoubleSide }));
+      mesh.position.copy(origin);
+      this.g.scene.add(mesh);
+      this.effects.push({ mesh, heart, life: heart ? 0.95 : 0.42,
+        velocity: new THREE.Vector3(Math.random() - 0.5, heart ? 0.8 : 0.5, Math.random() - 0.5) });
+    }
+  }
+
+  updateEffects(dt) {
+    for (let i = this.effects.length - 1; i >= 0; i--) {
+      const e = this.effects[i];
+      e.life -= dt;
+      if (e.life <= 0) { release(e.mesh); this.effects.splice(i, 1); continue; }
+      if (e.heart) e.mesh.quaternion.copy(this.g.camera.quaternion);
+      else e.velocity.y -= dt * 4;
+      e.mesh.position.addScaledVector(e.velocity, dt);
+      e.mesh.scale.setScalar(Math.min(1, e.life * 4));
+    }
+  }
+
+  interactionPlan(dt) {
+    const a = this.action;
+    if (!a) return null;
+    a.t += dt;
+    const dist = Math.hypot(this.pos.x - a.x, this.pos.z - a.z);
+    if (this.state === 'approachPet') {
+      if (dist > 0.35) return { x: a.x, z: a.z, speed: 7, pose: 'run' };
+      this.state = 'petting';
+      a.t = 0;
+      this.rewardBond(5, a.callbacks);
+      this.g.earn?.('pets');
+      a.callbacks.onPetStart?.(this.pos.clone());
+      this.bark(a.callbacks);
+    }
+    if (this.state === 'petting') {
+      if (a.t >= (this.g.camper.imported?.petPalm ? .30 : 0) + a.emitted * .4 && a.emitted < 4) { this.emitFeedback(true, a.callbacks); a.emitted++; }
+      if (a.t >= 1.8) this.endInteraction(true);
+      const palm = this.g.camper.imported?.petPalm;
+      if (palm) {
+        const hand = palm.getWorldPosition(this._v);
+        const camper = this.g.camper.group.position;
+        const crown = this.model.head.localToWorld(new THREE.Vector3(0, .11, 0));
+        this.returningToTee = this.g.onTee;
+        return { x: this.pos.x + hand.x - crown.x, z: this.pos.z + hand.z - crown.z,
+          near: 0, speed: 3, pose: 'pet', face: camper };
+      }
+      return this.rewardPose();
+    }
+    if (this.state === 'chaseTreat') {
+      const pos = a.biscuit.position;
+      const windup = a.callbacks.palm ? .32 : 0;
+      if (a.t < windup) {
+        a.callbacks.palm.getWorldPosition(pos);
+        a.origin.copy(pos);
+        return { x: this.pos.x, z: this.pos.z, pose: 'watchTreat', face: pos };
+      }
+      if (!a.thrown) { a.thrown = true; a.callbacks.onThrow?.(); }
+      const flightTime = a.t - windup, u = Math.min(flightTime / .85, 1);
+      const ground = this.g.world.heightAt(a.x, a.z) + 0.065;
+      pos.x = THREE.MathUtils.lerp(a.origin.x, a.x, u);
+      pos.z = THREE.MathUtils.lerp(a.origin.z, a.z, u);
+      const bounce = THREE.MathUtils.clamp((flightTime - 0.85) / 0.24, 0, 1);
+      pos.y = Math.max(this.g.world.heightAt(pos.x, pos.z) + 0.065,
+        THREE.MathUtils.lerp(a.origin.y, ground, u) + 5 * u * (1 - u)) + bounce * (1 - bounce) * 0.8;
+      a.biscuit.rotation.z = Math.min(flightTime, 1.09) * 8;
+      if (dist > 0.4 || u < 0.72 || (u < 1 && pos.y > this.pos.y + 0.8))
+        return { x: a.x, z: a.z, near: 0.24, pose: 'chaseTreat', speed: 12 };
+      this.state = 'eatTreat';
+      a.t = 0;
+      a.pickup = pos.clone();
+    }
+    if (this.state === 'eatTreat') {
+      if (a.t < .27) return { x: this.pos.x, z: this.pos.z, pose: 'sniff', face: a.pickup };
+      if (a.t >= .28 + a.emitted * 0.25 && a.emitted < 3) { this.emitFeedback(false, a.callbacks); a.emitted++; }
+      if (a.t >= 0.9) {
+        this.remainingHoles = 1;
+        this.rewardBond(20, a.callbacks);
+        this.emitFeedback(true, a.callbacks);
+        a.callbacks.onTreatReward?.();
+        this.state = 'happyHop';
+        a.t = 0;
+      } else {
+        return this.rewardPose('munch', false);
+      }
+    }
+    if (a.t >= 1.1) this.endInteraction(true);
+    return this.rewardPose(a.t < 0.65 ? 'hop' : 'pet', false);
+  }
+
+  teeRewardSpot() {
+    const g = this.g;
+    if (g.state !== 'aim' || !g.onTee) return null;
+    const a = g.aimAngle, golfer = g.camper.group.position;
+    // Offer the pet on the side of the golfer facing away from the ball.
+    const side = Math.sign((golfer.z - g.ball.z) * Math.cos(a) - (golfer.x - g.ball.x) * Math.sin(a)) || 1;
+    return { x: golfer.x - side * Math.sin(a) * .92 + Math.cos(a) * .66,
+      z: golfer.z + side * Math.cos(a) * .92 + Math.sin(a) * .66 };
+  }
+
+  rewardPose(pose = 'pet', besideGolfer = true) {
+    const spot = besideGolfer && this.teeRewardSpot();
+    if (spot) {
+      this.returningToTee = true;
+      return { ...spot, pose, near: 0, speed: 5, face: this.g.camera.position };
+    }
+    const cam = this.g.camera.position;
+    this.group.rotation.y = Math.atan2(cam.x - this.pos.x, cam.z - this.pos.z) + 0.18;
+    return { x: this.pos.x, z: this.pos.z, pose };
+  }
+
+  dispose() {
+    this.endInteraction();
+    this.effects.forEach(e => release(e.mesh));
+    this.effects.length = 0;
+    release(this.group);
+    release(this.shadow);
+    release(this.stick.mesh);
+    this.tag.remove();
+    this.stickMark.remove();
   }
 
   /** Send her for a mushroom; done() when she drops it at your feet. */
   fetch(item, done) {
     if (!this.friend || !this.placed) { done(); return; }
     this.dropStick();
+    this.endInteraction();
     this.fetching = { item, done, phase: 'go', t: 0 };
     this.sniffAt = null;
   }
@@ -370,6 +695,7 @@ export class Dog {
   dropStick() {
     const st = this.stick;
     st.phase = 'none';
+    this.leap = 0;
     st.mesh.visible = false;
     this.stickMark.style.display = 'none';
     if (this.sayText && /TUG/.test(this.sayText)) this.say(null);
@@ -463,8 +789,6 @@ export class Dog {
     const g = this.g, st = this.stick, { world } = g;
     if (st.phase === 'none') return;
     st.t += dt;
-    const yaw = this.group.rotation.y;
-    const mouth = () => st.mesh.position.set(this.pos.x + Math.sin(yaw) * 0.6, this.pos.y + 0.55 + (this.leap > 0 ? Math.sin((this.leap / 0.45) * Math.PI) * 0.6 : 0), this.pos.z + Math.cos(yaw) * 0.6);
     const near = (x, z, r) => Math.hypot(this.pos.x - x, this.pos.z - z) < r;
     st.mesh.visible = st.phase !== 'seek';
     if (st.phase === 'seek' && (near(st.x, st.z, 0.6) || st.t > 6)) { st.phase = 'bring'; st.t = 0; g.audio.pop?.(); }
@@ -492,8 +816,10 @@ export class Dog {
     }
     this.leap = Math.max(0, (this.leap || 0) - dt);
     if (st.phase === 'bring' || st.phase === 'back' || st.phase === 'tug') {
-      mouth();
-      st.mesh.rotation.set(0, yaw + Math.PI / 2 + (st.phase === 'tug' ? Math.sin(st.t * 18) * 0.25 : 0), Math.PI / 2);
+      this.model.mouth.getWorldPosition(st.mesh.position);
+      this.model.mouth.getWorldQuaternion(st.mesh.quaternion);
+      st.mesh.rotateZ(Math.PI / 2);
+      st.mesh.visible = true;
     } else if (st.phase === 'ground' || st.phase === 'chase') { st.mesh.position.set(st.x, st.y, st.z); st.mesh.rotation.set(0, 0.6, Math.PI / 2); }
     else if (st.phase === 'flying') st.mesh.position.set(st.x, st.y, st.z);
     // A sparkle on it, to say "throw me"
@@ -520,6 +846,32 @@ export class Dog {
 
   // ---- Wandering -----------------------------------------------------------------
 
+  clearRoamPath(x, z) {
+    const { ball, camper, putting, state, aimAngle = 0 } = this.g;
+    const start = this.pos, dx = x - start.x, dz = z - start.z;
+    const clearPoint = (p, radius) => {
+      const t = THREE.MathUtils.clamp(((p.x - start.x) * dx + (p.z - start.z) * dz) / (dx * dx + dz * dz || 1), 0, 1);
+      // If the stance moves over Kuri, allow a path directly out of it.
+      return Math.hypot(x - p.x, z - p.z) >= radius &&
+        (Math.hypot(start.x + t * dx - p.x, start.z + t * dz - p.z) >= radius || t === 0);
+    };
+    const liningUp = ['aim', 'charge', 'swing'].includes(state);
+    const portrait = liningUp && !putting && this.g.camera.aspect < .78;
+    if (!clearPoint(ball, portrait ? 1.3 : 2.2) || (camper.group.visible && !clearPoint(camper.group.position, portrait ? 1.5 : 2.6))) return false;
+    if (!putting && !liningUp) return true;
+    const ax = Math.cos(aimAngle), az = Math.sin(aimAngle);
+    const along = (px, pz) => (px - ball.x) * ax + (pz - ball.z) * az;
+    const side = (px, pz) => (pz - ball.z) * ax - (px - ball.x) * az;
+    const a = along(start.x, start.z), b = along(x, z);
+    const l = side(start.x, start.z), r = side(x, z);
+    if (l * r < 0) return false;
+    if (Math.max(a, b) < 0) return true;
+    const atBall = a === b ? l : l + (r - l) * (-a / (b - a));
+    const first = a < 0 ? atBall : l, last = b < 0 ? atBall : r;
+    return first * last >= 0 && Math.abs(last) >= 1.2 &&
+      (Math.abs(first) >= 1.2 || (a >= 0 && Math.abs(last) > Math.abs(first)));
+  }
+
   /**
    * Pottering about near a spot: trot somewhere a few metres away (beside the
    * shot, never in its way or in front of the camera), sit or sniff or flop
@@ -528,30 +880,37 @@ export class Dog {
   roam(anchor, rMin = 2.5, rMax = 6) {
     const g = this.g, { world } = g;
     let r = this.roamAt;
+    if (r && !this.clearRoamPath(r.x, r.z)) r = this.roamAt = null;
     const moved = !r || Math.hypot(r.ax - anchor.x, r.az - anchor.z) > 6;
     const here = r && Math.hypot(this.pos.x - r.x, this.pos.z - r.z) < 0.45;
     if (here && r.t === null) r.t = 2.5 + Math.random() * 4;
     if (moved || (here && (r.t -= 1 / 60) <= 0)) {
       const aim = g.aimAngle ?? 0;
+      const ax = Math.cos(aim), az = Math.sin(aim);
+      const side = (this.pos.z - anchor.z) * ax - (this.pos.x - anchor.x) * az;
+      this.roamSide = Math.sign(side) || this.roamSide || 1;
+      const portrait = g.camera.aspect < .78 && !g.putting;
+      const onTee = portrait && world.tee && Math.hypot(anchor.x - world.tee.x, anchor.z - world.tee.z) < 1;
       for (let i = 0; i < 28; i++) {
-        // Off to one side of the line of play (the same side each time, so she
-        // never trots across it), ahead of the camera so she stays in view;
-        // on the green, well wide of the putt
-        if (moved || !this.roamSide) this.roamSide = Math.random() < 0.5 ? 1 : -1;
-        const putt = g.putting;
-        // (later tries range wider, so a narrow putting view still finds a spot)
-        const wide = i / 28;
-        const a = aim + this.roamSide * (putt ? 0.5 + Math.random() * (0.6 + wide * 0.6) : 0.4 + Math.random() * 0.9);
-        const d = rMin + Math.random() * (rMax - rMin) * (1 + wide);
-        const x = anchor.x + Math.cos(a) * d, z = anchor.z + Math.sin(a) * d;
+        let along, lateral;
+        if (portrait) {
+          along = (onTee ? 2.0 : -.65) + Math.random() * .85;
+          lateral = 1.35 + Math.random() * .45;
+        } else {
+          const wide = i / 28;
+          const angle = g.putting ? .5 + Math.random() * (.6 + wide * .6) : .4 + Math.random() * .9;
+          const distance = (rMin + Math.random() * (rMax - rMin) * (1 + wide)) * (g.camera.aspect < .78 ? .65 : 1);
+          along = Math.cos(angle) * distance;
+          lateral = Math.sin(angle) * distance;
+        }
+        lateral *= this.roamSide;
+        const x = anchor.x + ax * along - az * lateral, z = anchor.z + az * along + ax * lateral;
         if (world.surfaceAt(x, z) === 'water') continue;
         // Never right up against the lens, or under the golfer's feet
         if (Math.hypot(x - g.camera.position.x, z - g.camera.position.z) < 4.5) continue;
-        const cg = g.camper.group.position;
-        if (g.camper.group.visible && Math.hypot(x - cg.x, z - cg.z) < 2.6) continue;
-        if (Math.hypot(x - g.ball.x, z - g.ball.z) < 2.2) continue;
+        if (!this.clearRoamPath(x, z)) continue;
         // In shot: a portrait screen is narrow, and a dog off its edge is no company
-        if (i < 26) {
+        if (portrait || i < 26) {
           const v = this._v.set(x, world.heightAt(x, z) + 0.4, z).project(g.camera);
           if (v.z > 1 || Math.abs(v.x) > 0.8 || v.y < -0.75 || v.y > 0.6) continue;
         }
@@ -559,20 +918,45 @@ export class Dog {
         break;
       }
     }
-    if (!this.roamAt) return null;
+    if (!this.roamAt) return { x: this.pos.x, z: this.pos.z, pose: 'sit', roaming: true };
     r = this.roamAt;
     const far = Math.hypot(this.pos.x - r.x, this.pos.z - r.z) > 25;
-    return { x: r.x, z: r.z, pose: r.pose, speed: far ? 9 : 2.4, near: 0.3 };
+    return { x: r.x, z: r.z, roaming: true, pose: r.pose, speed: far ? 9 : 2.4, near: 0.3 };
+  }
+
+  campSpot() {
+    return this.g.campsite.localToWorld(this._v.set(1, 0, -.55));
+  }
+
+  settleAtCamp() {
+    if (!this.friend) return;
+    const spot = this.campSpot();
+    this.pos.set(spot.x, this.g.world.heightAt(spot.x, spot.z), spot.z);
+    this.group.position.copy(this.pos);
+    const fire = this.g.campsite.position;
+    this.group.rotation.y = Math.atan2(fire.x - spot.x, fire.z - spot.z);
+    this.group.visible = this.placed = true;
+    this.mood = null;
+    this.model.update(0, 'sit', 0, false);
   }
 
   /** Where to be and what to do this frame, from the game's state. */
   plan() {
     const g = this.g, s = g.state, { ball, world } = g;
     const cg = g.camper.group;
+    if (this.returningToTee) {
+      const spot = this.safeTeeSpot;
+      if ((g.onTee || s === 'flight') && ['aim', 'swing', 'flight'].includes(s) && spot && Math.hypot(this.pos.x - spot.x, this.pos.z - spot.z) > .1)
+        return { x: spot.x, z: spot.z, near: 0, speed: 5, pose: 'sit' };
+      this.returningToTee = false;
+    }
+    if (this.rewardHold > 0 && ['aim', 'swing', 'flight', 'settle', 'summary', 'title'].includes(s)) return this.rewardPose('pet', false);
     if (s === 'title' && world && g.titleSpot && this.friend) {
       // Beside the camper as the camera sees them, not in front
       const t = g.titleSpot, c = Math.cos(t.angle), s2 = Math.sin(t.angle);
-      return { x: t.x - s2 * 1.0 + c * 0.15, z: t.z + c * 1.0 + s2 * 0.15, pose: 'sit', face: { x: g.camera.position.x, z: g.camera.position.z } };
+      const side = g.rig?.portrait ? 0.85 : 1.4;
+      const forward = g.rig?.portrait ? 0.3 : 0.15;
+      return { x: t.x + s2 * side + c * forward, z: t.z - c * side + s2 * forward, pose: 'sit', face: { x: g.camera.position.x, z: g.camera.position.z } };
     }
     if (!world || !g.round && s !== 'summary') return null;
     if (this.asleep) return { x: this.pos.x, z: this.pos.z, pose: 'lie', face: null };
@@ -592,11 +976,10 @@ export class Dog {
       return { x: cg.position.x + 0.8, z: cg.position.z + 0.4, pose: 'run', speed: 11, near: 0.9 };
     }
     if (s === 'summary') {
-      const site = g.campsite;
-      site.updateMatrixWorld();
+      if (g.campsite.visible === false) return null;
       // Across the fire from the camera, sitting up and facing it
       // (sitting reads as a dog from there; lying read as a cushion)
-      const v = this._v.set(1.0, 0, -0.55).applyMatrix4(site.matrixWorld);
+      const v = this.campSpot();
       return { x: v.x, z: v.z, pose: 'sit', face: { x: g.camera.position.x, z: g.camera.position.z }, speed: 6 };
     }
     if (s === 'cook' || s === 'nabe') {
@@ -607,7 +990,29 @@ export class Dog {
       const r = s === 'cook' ? 1.3 : 2.1;
       return { x: v.x + Math.cos(a) * r, z: v.z + Math.sin(a) * r, pose: 'beg', face: { x: v.x, z: v.z }, speed: 8 };
     }
-    if (s === 'holed' || s === 'result') {
+    if (s === 'result') {
+      const cam = g.camera, cup = world.cup;
+      const right = this._v.set(1, 0, 0).applyQuaternion(cam.quaternion);
+      right.y = 0;
+      right.normalize();
+      const rx = right.x, rz = right.z;
+      // Prefer camera-right, keeping the whole dog inside the viewport on narrow phones.
+      for (const side of [1, -1]) {
+        for (const offset of [3.1, 2.6, 2, 1.5, 1]) {
+          const x = cup.x + rx * side * offset - rz * 1.5;
+          const z = cup.z + rz * side * offset + rx * 1.5;
+          if (world.surfaceAt(x, z) === 'water') continue;
+          const ground = world.heightAt(x, z);
+          const feet = this._v.set(x, ground, z).project(cam);
+          if (Math.abs(feet.x) > 0.86 || feet.y < -0.85) continue;
+          const head = this._v.set(x, ground + 1.1, z).project(cam);
+          if (Math.abs(head.x) > 0.86 || head.y > 0.9) continue;
+          return { x, z, pose: 'sit', face: cam.position, frameResult: true };
+        }
+      }
+      return { x: cup.x, z: cup.z, pose: 'sit', face: cam.position, frameResult: true };
+    }
+    if (s === 'holed') {
       // Bounding round by the camper, on the far side of the cup from the camera
       const cam = g.camera.position, c = world.cup;
       const a = Math.atan2(c.z - cam.z, c.x - cam.x) - 0.5;
@@ -627,12 +1032,26 @@ export class Dog {
     return this.roam(this.anchor, g.putting ? 2.6 : 3.4, g.putting ? 5 : 7);
   }
 
+  updateShadow(ground = this.g.world.heightAt(this.pos.x, this.pos.z)) {
+    const lift = Math.max(0, this.group.position.y - ground)
+      + Math.abs(Math.sin(this.model.t * 7)) * 0.12 * SCALE * this.model.p.hop;
+    this.shadow.visible = this.group.visible;
+    this.shadow.position.set(this.pos.x, ground + 0.025, this.pos.z);
+    this.shadow.rotation.y = this.group.rotation.y;
+    this.shadow.scale.setScalar(1 + lift * 0.25);
+    this.shadow.material.uniforms.opacity.value = 0.54 / (1 + lift);
+  }
+
   update(dt) {
     const g = this.g;
-    this.maybeStick(dt);
-    const want = this.plan();
-    if (!want) { this.group.visible = false; this.tag.classList.add('hidden'); this.placed = this.placed && g.state !== 'title'; return; }
+    this.updateEffects(dt);
+    this.happyTimer = Math.max(0, this.happyTimer - dt);
+    this.rewardHold = Math.max(0, this.rewardHold - dt);
+    if (!this.action && !this.rewardHold) this.maybeStick(dt);
+    const want = this.interactionPlan(dt) || this.plan();
+    if (!want) { this.shadow.visible = this.group.visible = false; this.tag.classList.add('hidden'); this.placed = this.placed && g.state !== 'title'; return; }
     const { world } = g;
+    if (g.state === 'title' && !this.placed) this.pos.set(want.x, world.heightAt(want.x, want.z), want.z);
     if (!this.group.visible || !this.placed) {
       // Arrive from just off camera rather than appear on the spot
       this.placed = true;
@@ -643,19 +1062,27 @@ export class Dog {
       }
     }
     this.group.visible = true;
+    if (want.frameResult) {
+      this.pos.x = want.x;
+      this.pos.z = want.z;
+    }
     const dx = want.x - this.pos.x, dz = want.z - this.pos.z;
     const dist = Math.hypot(dx, dz);
     const near = want.near ?? 0.25;
     let pose = want.pose, speed = 0;
-    if (dist > near + 0.05) {
+    if (dist > near + 0.05 && (!want.roaming || this.clearRoamPath(want.x, want.z))) {
       // Trot when close, gallop when far, never slower than the camera
       speed = Math.min(want.speed || 9, Math.max(3, dist * 2.2));
       if (dist > 45) speed = Math.max(speed, dist * 0.9);
       const step = Math.min(dist - near, speed * dt);
       this.pos.x += (dx / dist) * step;
       this.pos.z += (dz / dist) * step;
-      this.group.rotation.y = Math.atan2(dx, dz);
-      pose = 'run';
+      if (want.face && want.pose === 'pet') {
+        const yaw = Math.atan2(want.face.x - this.pos.x, want.face.z - this.pos.z);
+        const delta = yaw - this.group.rotation.y;
+        this.group.rotation.y += Math.atan2(Math.sin(delta), Math.cos(delta)) * Math.min(1, dt * 9);
+      } else this.group.rotation.y = Math.atan2(dx, dz);
+      pose = want.pose === 'pet' ? 'pet' : want.pose === 'chaseTreat' ? want.pose : 'run';
     } else if (want.face) {
       const fy = Math.atan2(want.face.x - this.pos.x, want.face.z - this.pos.z);
       let d = fy - this.group.rotation.y;
@@ -673,21 +1100,31 @@ export class Dog {
       f.t += dt;
       if (f.phase === 'go' && (dist <= near + 0.1 || f.t > 6)) { f.phase = 'back'; f.t = 0; f.item.carried = true; g.audio.pop?.(); }
       else if (f.phase === 'back' && (dist <= near + 0.15 || f.t > 6)) { this.fetching = null; f.done(); this.react('hop', 1); this.hearts(2); }
-      if (f.item.carried && f.item.mesh) {
-        // In her mouth
-        const yaw = this.group.rotation.y;
-        f.item.mesh.position.set(this.pos.x + Math.sin(yaw) * 0.55, this.pos.y + 0.55, this.pos.z + Math.cos(yaw) * 0.55);
-      }
+
     }
 
     if (this.mood) {
       this.mood.t -= dt;
       if (this.mood.t <= 0) this.mood = null;
-      else if (pose !== 'run' || this.mood.pose === 'hop') pose = this.mood.pose;
+      else if (!this.action && (pose !== 'run' || this.mood.pose === 'hop')) pose = this.mood.pose;
     }
     this.group.position.copy(this.pos);
+    const leap = this.leap > 0 ? Math.sin(this.leap / 0.45 * Math.PI) * 0.6 : 0;
+    this.group.position.y += leap;
+    this.model.update(dt, pose, speed, this.asleep);
     this.updateStick(dt);
-    this.model.update(dt, pose, speed);
+    if (this.state === 'eatTreat') {
+      const { biscuit, pickup, t } = this.action;
+      const bite = THREE.MathUtils.smoothstep(t, .1, .28);
+      const mouth = this.model.mouth.getWorldPosition(this._v);
+      biscuit.position.lerpVectors(pickup, mouth, bite);
+      biscuit.scale.setScalar(1 - THREE.MathUtils.smoothstep(t, .28, .54));
+      biscuit.visible = t < .54;
+    }
+    if (this.fetching?.item.carried && this.fetching.item.mesh) {
+      this.model.mouth.getWorldPosition(this.fetching.item.mesh.position);
+    }
+    this.updateShadow(ground);
     this.model.setGlow(g.sky.night);
 
     // zZz over her head while asleep

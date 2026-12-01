@@ -10,11 +10,34 @@
  */
 
 export const SKINS = [0xffe2c8, 0xf6cfa6, 0xd9a273, 0x9a6642];
-export const HAIR_COLORS = [0x3a2a22, 0x6b4a32, 0xc98d4b, 0xf2d58a, 0x2f3a5c, 0xe58fa6, 0x8e9aa6];
+export const HAIR_COLORS = [0x3a2a22, 0x6b4a32, 0xc98d4b, 0xf2d58a, 0x2f3a5c, 0xe58fa6, 0x8e9aa6, 0x89c5a8, 0xf48979, 0xb09ae0];
+export const JERSEYS = [0x327e77, 0xc95943, 0x5474a5, 0xe3bb64, 0xaa638c, 0x729b83];
+export const HAIR_RIBBONS = [0, 0xffda85, 0xdb6d66];
+export const STARTER_KITS = [
+  { name: 'Sea Glass', jersey: 0, striped: 0, hat: 0, ribbon: 0 },
+  { name: 'Regatta', jersey: 2, striped: 1, hat: 0, ribbon: 0 },
+  { name: 'Lifeguard', jersey: 1, striped: 0, hat: 0, ribbon: 1 },
+  { name: 'Breakwater', jersey: 0, striped: 1, hat: 0, ribbon: 2 },
+  { name: 'Sunrise', jersey: 3, striped: 0, hat: 0, ribbon: 2 },
+  { name: 'Headlands', jersey: 2, striped: 0, hat: 0, ribbon: 1 },
+  { name: 'Wild Aster', jersey: 4, striped: 0, hat: 0, ribbon: 1 },
+  { name: 'Fern Trail', jersey: 5, striped: 1, hat: 0, ribbon: 2 },
+];
 export const HAIR_STYLES = ['short', 'spiky', 'messy', 'parted', 'curly', 'buzz', 'bob', 'bun', 'long', 'twintails', 'ponytail'];
 export const EYE_SHAPES = ['round', 'soft', 'sharp', 'sleepy', 'smiley'];
-export const EXTRAS = ['none', 'glasses', 'freckles', 'plaster'];
-export const EYE_COLORS = [0x4aa3d9, 0x8a5fd0, 0x4fae6a, 0xc98a3a, 0xd9587a, 0x5a4a42];
+export const EXTRAS = ['none', 'glasses', 'freckles', 'plaster', 'sunglasses', 'flower', 'visor'];
+export const EYE_COLORS = [0x4aa3d9, 0x8a5fd0, 0x4fae6a, 0xc98a3a, 0xd9587a, 0x5a4a42, 0x52c5b8, 0x838dbd];
+
+export const DOG_BANDANAS = [
+  { name: 'Coral Camp', color: 0xe36d62, pets: 0 },
+  { name: 'Teal Sea', color: 0x408d91, pets: 0 },
+  { name: 'Sun Gold', color: 0xe6ac42, pets: 3 },
+  { name: 'Berry Plaid', color: 0xaa4969, pets: 6 },
+  { name: 'Mint Leaf', color: 0x88bf98, pets: 10 },
+  { name: 'Royal Navy', color: 0x394b83, pets: 15 },
+];
+
+const bandanaIndex = (i) => Number.isInteger(i) && DOG_BANDANAS[i] ? i : 0;
 
 /**
  * Outfits, layered the way a camper dresses: a top over a shirt, bottoms over
@@ -63,10 +86,35 @@ export const OUTFITS = [
     goal: ['pets', 15], how: 'Give Kuri 15 pats' },
 ];
 
+// Preserve starter jersey indices in saved looks. Bonus jerseys are selected
+// through their milestone kit in the creator.
+export const STARTER_JERSEY_COUNT = JERSEYS.length;
+const proStyles = {
+  beanie: ['Alpine Frost', 0x729dbf, 1, 1],
+  ranger: ['Pine Ridge', 0x586b40, 0, 1],
+  puffer: ['Snow Patrol', 0xe4e9ee, 1, 2],
+  flannel: ['Red Plaid', 0xa34234, 1, 0],
+  owl: ['Midnight Gold', 0x30314d, 0, 1],
+  chef: ['Chef Whites', 0xf3eddd, 0, 2],
+  classic: ['Club Green', 0x29543e, 1, 1],
+  gold: ['Solar Gold', 0xebaa35, 0, 0],
+  hanten: ['Indigo Weave', 0x394e78, 1, 2],
+  skipper: ['Lake Breeze', 0x309daa, 0, 1],
+  walker: ['Copper Trail', 0xba7544, 1, 0],
+};
+
+export const BONUS_KITS = OUTFITS.filter(outfit => outfit.goal).map(outfit => {
+  const [name, jacket, striped, ribbon] = proStyles[outfit.id];
+  const jersey = JERSEYS.push(jacket) - 1;
+  const palette = { label: name, jacket, trim: outfit.trim, seam: outfit.bottomColor,
+    scarf: outfit.scarf ?? outfit.shirt, shorts: outfit.bottomColor };
+  return { name, outfit: outfit.id, jersey, striped, ribbon, palette };
+});
+
 export const outfitById = (id) => OUTFITS.find((o) => o.id === id) || OUTFITS[0];
 
 export function defaultLook() {
-  return { body: 'girl', skin: 0, hair: 'long', hairColor: 5, eyes: 0, eyeShape: 'round', extra: 'none', outfit: 'trail', name: 'Camper' };
+  return { dogBandana: 0, model: 'golfer', akiPalette: 'woodland', body: 'girl', skin: 0, hair: 'long', hairColor: 5, eyes: 0, eyeShape: 'round', extra: 'none', outfit: 'trail', name: 'Camper' };
 }
 
 export function newCamp() {
@@ -84,7 +132,7 @@ export function loadCamp(saved) {
   const fresh = newCamp();
   if (!saved) return fresh;
   return {
-    look: { ...fresh.look, ...saved.look },
+    look: { ...fresh.look, ...saved.look, dogBandana: bandanaIndex(saved.look?.dogBandana), model: saved.look?.model || 'classic' },
     made: !!saved.made,
     dog: !!saved.dog,
     stats: { ...fresh.stats, ...saved.stats },
@@ -112,6 +160,14 @@ export function progress(camp, outfit) {
 export function cleanLook(look = {}) {
   const base = defaultLook();
   return {
+    model: ['golfer', 'aki', 'classic'].includes(look.model) ? look.model : 'classic',
+    dogBandana: bandanaIndex(look.dogBandana),
+    akiPalette: ['woodland', 'sunset', 'alpine', 'sakura', 'midnight'].includes(look.akiPalette) || BONUS_KITS.some(kit => kit.outfit === look.akiPalette) ? look.akiPalette : 'woodland',
+    jersey: Number.isInteger(look.jersey) && JERSEYS[look.jersey] ? look.jersey : 0,
+    ribbon: Number.isInteger(look.ribbon) && HAIR_RIBBONS[look.ribbon] ? look.ribbon : 0,
+    striped: look.striped === 1 ? 1 : 0,
+    hat: [1,2].includes(look.hat) ? look.hat : 0,
+    cropped: look.cropped === 1 ? 1 : 0,
     body: look.body === 'boy' ? 'boy' : 'girl',
     skin: Number.isInteger(look.skin) && look.skin >= 0 && look.skin < SKINS.length ? look.skin : base.skin,
     hair: HAIR_STYLES.includes(look.hair) ? look.hair : base.hair,

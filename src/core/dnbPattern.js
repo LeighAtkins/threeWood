@@ -20,9 +20,9 @@ export const STEPS = 16;
 
 /** Which level each game state plays at. */
 export const SCENE_LEVEL = {
-  title: 0, summary: 0,
-  intro: 1, aim: 1, swing: 1, settle: 1, holed: 1, result: 1,
-  flight: 2,
+  title: 0, summary: 0, creator: 0, putting: 0, putt: 0, campfire: 0, camp: 0, tee: 0,
+  intro: 1, aim: 0, swing: 1, settle: 1, holed: 2, result: 1,
+  flight: 2, celebrate: 2,
 };
 
 // --- The break ---------------------------------------------------------------
@@ -118,15 +118,55 @@ const CHORDS = {
   Ab:  { bass: ['Ab2', 'Eb3', 'Ab3'], keys: ['Gb3', 'Bb3', 'C4', 'F4'] },
 };
 const FORM = ['Db', 'Db', 'Eb', 'Eb', 'Cm', 'Cm', 'Fm', 'Fm', 'Db', 'Db', 'Eb', 'Eb', 'Fm', 'Fm', 'Ebm', 'Ab'];
-const chordAt = (bar) => CHORDS[FORM[bar % FORM_BARS]];
-const chordStarts = (bar) => bar % FORM_BARS === 0 || FORM[bar % FORM_BARS] !== FORM[(bar % FORM_BARS) - 1];
+// All palettes share the tune's Ab-major pitch collection. Changing the
+// home chord lets the same answering phrase take on a different colour.
+CHORDS.AbMaj = { bass: ['Ab2', 'Eb3', 'Ab3'], keys: ['G3', 'Bb3', 'C4', 'Eb4'] };
+CHORDS.DbLyd = { bass: ['Db2', 'Ab2', 'Db3'], keys: ['F3', 'C4', 'Eb4', 'G4'] };
+CHORDS.Bbm = { bass: ['Bb1', 'F2', 'Bb2'], keys: ['Ab3', 'C4', 'Db4', 'F4'] };
+
+const sunny = ['AbMaj', 'AbMaj', 'Db', 'Db', 'Cm', 'Cm', 'Fm', 'Fm', 'Db', 'Db', 'Eb', 'Eb', 'Fm', 'Fm', 'Bbm', 'Eb'];
+const glass = ['DbLyd', 'DbLyd', 'AbMaj', 'AbMaj', 'Db', 'Db', 'Fm', 'Fm', 'DbLyd', 'DbLyd', 'Cm', 'Cm', 'AbMaj', 'AbMaj', 'Ebm', 'Ab'];
+const deep = ['Fm', 'Fm', 'Bbm', 'Bbm', 'Cm', 'Cm', 'Fm', 'Fm', 'Bbm', 'Bbm', 'Cm', 'Cm', 'Fm', 'Fm', 'Ebm', 'Ab'];
+// Each entry in these eight-chord phrases lasts two bars.
+const pairs = (...chords) => chords.flatMap(chord => [chord, chord]);
+const palettes = new Map([
+  ['parkland', sunny], ['links', FORM], ['snow', glass], ['volcano', deep],
+  ['pines', pairs('Cm', 'Fm', 'Bbm', 'Eb', 'Cm', 'Db', 'Bbm', 'Eb')],
+  ['tropics', pairs('AbMaj', 'Bbm', 'Cm', 'DbLyd', 'Fm', 'Bbm', 'Eb', 'AbMaj')],
+  ['autumn', pairs('Fm', 'Db', 'AbMaj', 'Eb', 'Cm', 'Fm', 'Bbm', 'Ab')],
+  ['blossom', pairs('DbLyd', 'Cm', 'Bbm', 'AbMaj', 'Db', 'Fm', 'Bbm', 'Eb')],
+  ['desert', pairs('Bbm', 'Fm', 'Eb', 'Bbm', 'Db', 'Ebm', 'Ab', 'Db')],
+  ['cave', pairs('Ebm', 'Ab', 'Db', 'Bbm', 'Ebm', 'DbLyd', 'Ab', 'Ebm')],
+  ['toadstool', pairs('DbLyd', 'Fm', 'Ebm', 'Ab', 'DbLyd', 'Cm', 'Bbm', 'Ab')],
+  ['meadow', pairs('AbMaj', 'Fm', 'Db', 'Eb', 'AbMaj', 'Cm', 'Db', 'Eb')],
+  ['island', pairs('Db', 'AbMaj', 'Bbm', 'Fm', 'DbLyd', 'Eb', 'Cm', 'AbMaj')],
+]);
+export const chordProgFor = (biome) => palettes.get(biome) ?? FORM;
+const chordAt = (bar, biome) => CHORDS[chordProgFor(biome)[bar % FORM_BARS]];
+const chordStarts = (bar, biome) => bar % FORM_BARS === 0 || chordAt(bar, biome) !== chordAt(bar - 1, biome);
+
+export function arpStep(step, bar, biome) {
+  const index = (bar % 2 ? [3, 10] : [7, 14]).indexOf(step);
+  if (index < 0 || isFill(bar, step)) return null;
+  const degree = (bar + index * 2) % 4;
+  const note = chordAt(bar, biome).keys[sectionOf(bar) % 2 ? 3 - degree : degree];
+  return { note, steps: 2 };
+}
+
+export function percStep(step, bar) {
+  if (isFill(bar, step)) return null;
+  if (bar % FORM_BARS === 15 && step === 11) return { voice: 'rim', velocity: 0.22 };
+  if (step === 6 || step === 14) return { voice: 'shaker', velocity: step === 6 ? 0.55 : 0.36 };
+  if (bar % 4 === 1 && step === (sectionOf(bar) % 2 ? 9 : 11)) return { voice: 'rim', velocity: 0.55 };
+  return null;
+}
 
 /** The pad chord starting on this step, if any: { notes, steps }. */
-export function padStep(bar, step) {
-  if (step !== 0 || !chordStarts(bar)) return null;
+export function padStep(bar, step, biome) {
+  if (step !== 0 || !chordStarts(bar, biome)) return null;
   let bars = 1;
-  while (bars < 2 && !chordStarts(bar + bars)) bars++;
-  return { notes: chordAt(bar).keys, steps: bars * STEPS };
+  while (bars < 2 && !chordStarts(bar + bars, biome)) bars++;
+  return { notes: chordAt(bar, biome).keys, steps: bars * STEPS };
 }
 
 // Electric piano comping: [step, length], pushed off the beat the way the style likes it
@@ -137,9 +177,9 @@ const COMP = [
 const COMP_INTRO = [[[0, 10]], [[0, 6], [11, 4]]];
 
 /** The keys chord starting on this step, if any: { notes, steps }. The first pass is sparse. */
-export function compStep(bar, step) {
+export function compStep(bar, step, biome) {
   const hit = (sectionOf(bar) === 0 ? COMP_INTRO : COMP)[bar % 2].find((n) => n[0] === step);
-  return hit ? { notes: chordAt(bar).keys, steps: hit[1] } : null;
+  return hit ? { notes: chordAt(bar, biome).keys, steps: hit[1] } : null;
 }
 
 // --- Bass --------------------------------------------------------------------
@@ -151,10 +191,10 @@ const BASS = [
 ];
 
 /** The bass note starting on this step, if any: { note, steps }. */
-export function bassStep(bar, step) {
+export function bassStep(bar, step, biome) {
   if (isBreakdown(bar)) return null;
   const hit = BASS[bar % 2].find((n) => n[0] === step);
-  return hit ? { note: chordAt(bar).bass[hit[1]], steps: hit[2] } : null;
+  return hit ? { note: chordAt(bar, biome).bass[hit[1]], steps: hit[2] } : null;
 }
 
 // --- The tune ----------------------------------------------------------------

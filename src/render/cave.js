@@ -57,8 +57,9 @@ export function buildCave(world) {
   }
   geo = geo.toNonIndexed();
   const pos = geo.attributes.position, col = new Float32Array(pos.count * 3);
+  const crystalFaces = [], crystalColors = [];
   const rock = new THREE.Color(0x56606c), high = new THREE.Color(0x3c4450), wallC = new THREE.Color(0x6a6c76);
-  const vein = new THREE.Color(0x4af0e0), warm = new THREE.Color(0xffd9a0), c = new THREE.Color();
+  const vein = new THREE.Color(0x307b80), warm = new THREE.Color(0xffd9a0), c = new THREE.Color();
   const a = new THREE.Vector3(), b = new THREE.Vector3(), d = new THREE.Vector3(), n = new THREE.Vector3();
   for (let i = 0; i < pos.count; i += 3) {
     a.fromBufferAttribute(pos, i); b.fromBufferAttribute(pos, i + 1); d.fromBufferAttribute(pos, i + 2);
@@ -76,13 +77,28 @@ export function buildCave(world) {
       if (q < 1.6) c.lerp(warm, 0.55 * Math.exp(-q * q * 2.2));
     }
     const seam = Math.max(0, noise(x * 0.07 + 90, z * 0.07 - 90) - 0.8) * 5;
-    if (seam > 0) c.lerp(vein, Math.min(0.85, seam));
+    if (seam > 0) c.lerp(vein, Math.min(0.38, seam));
+    if (seam > .22 && i % 15 === 0 && e < WALL_FROM) {
+      // A ridge projects below the rock, with two differently lit mineral faces.
+      const y = (a.y + b.y + d.y) / 3 - .16;
+      const root = [x - 1.2, y, z - .3], end = [x + 1.35, y - .2, z + .3];
+      const facet = [x + .35, y - 1.15, z];
+      crystalFaces.push(...root, ...facet, x, y, z - .42, ...facet, ...end, x, y, z - .42,
+        ...root, x, y, z + .42, ...facet, ...facet, x, y, z + .42, ...end);
+      for (let k = 0; k < 12; k++) crystalColors.push(...(k < 6 ? [.10,.55,.51] : [.03,.23,.27]));
+    }
     for (let k = 0; k < 3; k++) { col[(i + k) * 3] = c.r; col[(i + k) * 3 + 1] = c.g; col[(i + k) * 3 + 2] = c.b; }
   }
   geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
   const shell = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide }));
   shell.name = 'caveShell';
   group.add(shell);
+  if (crystalFaces.length) {
+    const crystals = new THREE.BufferGeometry();
+    crystals.setAttribute('position', new THREE.Float32BufferAttribute(crystalFaces, 3));
+    crystals.setAttribute('color', new THREE.Float32BufferAttribute(crystalColors, 3));
+    group.add(new THREE.Mesh(crystals, new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide })));
+  }
 
   // ---- Stalactites: long ones only away from the line of play --------------------
   const tips = [], glowTips = [];
@@ -106,7 +122,7 @@ export function buildCave(world) {
   }
   if (glowTips.length) {
     // (a few are crystal, and glow)
-    const m = new THREE.Mesh(mergeGeometries(glowTips), new THREE.MeshBasicMaterial({ color: 0x6af0e8 }));
+    const m = new THREE.Mesh(mergeGeometries(glowTips), new THREE.MeshLambertMaterial({ color: 0x70ded3, emissive: 0x246e73, flatShading: true }));
     m.name = 'crystalTips';
     group.add(m);
   }
@@ -133,6 +149,19 @@ export function buildCave(world) {
         gl_FragColor = vec4(uColor, a); // (additive: adds uColor * a)
       }`,
   });
+  const size = 64, pixels = new Uint8Array(size * size * 4);
+  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+    const r = Math.hypot((2 * x + 1) / size - 1, (2 * y + 1) / size - 1);
+    const i = 4 * (y * size + x);
+    pixels[i] = pixels[i + 1] = pixels[i + 2] = 255;
+    pixels[i + 3] = Math.round(255 * (1 - smooth(0, 1, r)) ** 2);
+  }
+  const glow = new THREE.DataTexture(pixels, size, size);
+  glow.magFilter = glow.minFilter = THREE.LinearFilter;
+  glow.needsUpdate = true;
+  const poolMat = new THREE.MeshBasicMaterial({ color: 0xffdf99, map: glow, transparent: true,
+    opacity: .38, depthWrite: false, blending: THREE.AdditiveBlending });
+  poolMat.addEventListener('dispose', () => glow.dispose());
   for (const s of spots) {
     const top = world.ceilingAt(s.x, s.z), ground = world.heightAt(s.x, s.z);
     const h = top - ground + 1;
@@ -145,7 +174,7 @@ export function buildCave(world) {
     hole.position.set(s.x, top - 0.3, s.z);
     group.add(hole);
     // ...and a warm pool of it on the ground
-    const pool = new THREE.Mesh(new THREE.CircleGeometry(s.r * 1.1, 24).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ color: 0xfff0c0, transparent: true, opacity: 0.16, depthWrite: false, blending: THREE.AdditiveBlending }));
+    const pool = new THREE.Mesh(new THREE.CircleGeometry(s.r * 1.1, 24).rotateX(-Math.PI / 2), poolMat);
     pool.position.set(s.x, ground + 0.08, s.z);
     group.add(pool);
   }

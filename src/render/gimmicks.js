@@ -12,6 +12,7 @@
  */
 
 import * as THREE from 'three';
+import { bakeStatic, unifyMaterials } from './bake.js';
 
 const RING_R = 3.6;
 export const BULL = [3, 7.5, 12.5]; // radii of the bull, inner and outer
@@ -77,11 +78,14 @@ export class Gimmicks {
   load(world) {
     if (this.group) {
       this.scene.remove(this.group);
+      const geos = new Set(), mats = new Set();
       this.group.traverse((o) => {
         if (!o.isMesh) return;
-        o.geometry.dispose();
-        for (const m of [].concat(o.material)) { m.map?.dispose(); m.dispose(); }
+        if (o.geometry) geos.add(o.geometry);
+        for (const m of [].concat(o.material)) if (m && !m.userData?.shared) mats.add(m);
       });
+      for (const g of geos) g.dispose();
+      for (const m of mats) { m.map?.dispose(); m.dispose(); }
     }
     this.group = new THREE.Group();
     this.scene.add(this.group);
@@ -134,16 +138,17 @@ export class Gimmicks {
     part(new THREE.CylinderGeometry(0.05, 0.05, 0.12, 8), lam(0xc0c4c8), 0.93, 0.62, 0.25).rotation.z = Math.PI / 2 - 0.32; // reel
     const tipX = 1.05 + Math.sin(0.32) * 1.3, tipY = 1.22 + Math.cos(0.32) * 1.3;
     part(new THREE.CylinderGeometry(0.004, 0.004, tipY - 0.55, 3), lam(0xf4ead8), tipX, (tipY + 0.55) / 2, 0.25);
-    const float = new THREE.Group();
-    float.position.set(tipX, 0.48, 0.25);
-    float.add(new THREE.Mesh(new THREE.SphereGeometry(0.07, 8, 4, 0, Math.PI * 2, 0, Math.PI / 2), lam(0xff4d4d)));
-    float.add(new THREE.Mesh(new THREE.SphereGeometry(0.07, 8, 4, 0, Math.PI * 2, Math.PI / 2, Math.PI / 2), lam(0xfff8ec)));
-    sign.add(float);
+    const floatTop = new THREE.Mesh(new THREE.SphereGeometry(0.07, 8, 4, 0, Math.PI * 2, 0, Math.PI / 2), lam(0xff4d4d));
+    floatTop.position.set(tipX, 0.48, 0.25);
+    const floatBot = new THREE.Mesh(new THREE.SphereGeometry(0.07, 8, 4, 0, Math.PI * 2, Math.PI / 2, Math.PI / 2), lam(0xfff8ec));
+    floatBot.position.set(tipX, 0.48, 0.25);
+    sign.add(floatTop, floatBot);
     // And a bucket for the catch
-    const pail = part(new THREE.CylinderGeometry(0.2, 0.16, 0.3, 10, 1, true), lam(0x8fb6c8, { side: THREE.DoubleSide }), -1.0, 0.15, 0.35);
-    pail.add(new THREE.Mesh(new THREE.TorusGeometry(0.2, 0.012, 4, 12, Math.PI), lam(0x5a6670)));
-    pail.children[0].position.y = 0.15;
+    part(new THREE.CylinderGeometry(0.2, 0.16, 0.3, 10, 1, true), lam(0x8fb6c8, { side: THREE.DoubleSide }), -1.0, 0.15, 0.35);
+    part(new THREE.TorusGeometry(0.2, 0.012, 4, 12, Math.PI), lam(0x5a6670), -1.0, 0.30, 0.35);
     part(new THREE.CircleGeometry(0.17, 10).rotateX(-Math.PI / 2), lam(0x3c7fa8), -1.0, 0.22, 0.35);
+    unifyMaterials(sign);
+    bakeStatic(sign, new Set([board]));
     this.group.add(sign);
   }
 
@@ -220,22 +225,22 @@ export class Gimmicks {
         dot.scale.set(size * r * 0.8, size * r * 0.16, size * r * 0.8);
         g.add(dot);
       }
-      // Two babies at its foot
+      // Two babies at its foot (flattened directly into pad group so bakeStatic merges them)
       for (const [bx, bz, s] of [[0.62, 0.3, 0.32], [-0.5, 0.55, 0.24]]) {
-        const baby = new THREE.Group();
-        baby.position.set(bx * r, 0, bz * r);
+        const sc = s * 2.4;
         const bs = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.16, 0.5, 8), cream);
-        bs.position.y = 0.25;
+        bs.position.set(bx * r, 0.25 * sc, bz * r);
+        bs.scale.setScalar(sc);
         const bc = new THREE.Mesh(new THREE.SphereGeometry(0.34, 10, 6, 0, Math.PI * 2, 0, Math.PI / 2), red);
-        bc.position.y = 0.45;
-        bc.scale.y = 0.75;
-        baby.add(bs, bc);
-        baby.scale.setScalar(s * 2.4);
-        g.add(baby);
+        bc.position.set(bx * r, 0.45 * sc, bz * r);
+        bc.scale.set(sc, 0.75 * sc, sc);
+        g.add(bs, bc);
       }
+      bakeStatic(g);
       this.group.add(g);
       this.pads.push({ ...p, y, top: y + 1.2 + p.r * 0.62, mesh: g, squash: 0, cool: 0 });
     }
+    spotGeo.dispose();
   }
 
   /** Hang the rings along a shot's flight. points: flat xyz from the aim preview. */
@@ -252,23 +257,40 @@ export class Gimmicks {
       const dir = q.clone().sub(p).normalize();
       // Off to one side, so the second and third want a nudge in the air
       p.x += -dir.z * side[i]; p.z += dir.x * side[i];
-      const mat = new THREE.MeshBasicMaterial({ color: 0xffc83a, transparent: true, opacity: 0.95, fog: false });
-      const mesh = new THREE.Mesh(new THREE.TorusGeometry(RING_R, 0.2, 8, 32), mat);
-      // A bright inner lip and eight little lamps round the hoop
-      const trim = new THREE.MeshBasicMaterial({ color: 0xfff6d8, transparent: true, opacity: 0.95, fog: false });
-      mesh.add(new THREE.Mesh(new THREE.TorusGeometry(RING_R - 0.2, 0.07, 4, 32), trim));
+      const mat = new THREE.MeshBasicMaterial({ transparent: true, fog: false });
+      const trim = mat.clone();
+      const ringGroup = new THREE.Group();
+      const rim = new THREE.MeshBasicMaterial({ color: 0x3a2a14, transparent: true, fog: false });
+      ringGroup.add(new THREE.Mesh(new THREE.TorusGeometry(RING_R + .27, .12, 8, 32), rim));
+      ringGroup.add(new THREE.Mesh(new THREE.TorusGeometry(RING_R, 0.2, 8, 32), mat));
+      ringGroup.add(new THREE.Mesh(new THREE.TorusGeometry(RING_R - 0.2, 0.07, 4, 32), trim));
       const bulb = new THREE.SphereGeometry(0.17, 6, 4);
-      for (let k = 0; k < 8; k++) {
-        const a = (k / 8) * Math.PI * 2;
-        const lamp = new THREE.Mesh(bulb, k % 2 ? trim : mat);
+      for (let b = 0; b < 8; b++) {
+        const a = (b / 8) * Math.PI * 2;
+        const lamp = new THREE.Mesh(bulb, b % 2 ? trim : mat);
         lamp.position.set(Math.cos(a) * (RING_R + 0.18), Math.sin(a) * (RING_R + 0.18), 0);
-        mesh.add(lamp);
+        ringGroup.add(lamp);
       }
-      mesh.position.copy(p);
-      mesh.lookAt(p.clone().add(dir));
-      this.group.add(mesh);
-      this.rings.push({ p, mesh, mat, trim, hit: false, t: 0 });
+      bakeStatic(ringGroup);
+      bulb.dispose();
+      ringGroup.position.copy(p);
+      ringGroup.lookAt(p.clone().add(dir));
+      this.group.add(ringGroup);
+      this.rings.push({ p, mesh: ringGroup, mat, trim, rim, hit: false, t: 0 });
     });
+    this.highlightRings();
+  }
+
+  highlightRings() {
+    const gold = [0xfff0a8, 0xe5a632, 0xd48f22];
+    let rank = 0;
+    for (const ring of this.rings) {
+      if (ring.hit) continue;
+      ring.leading = rank === 0;
+      ring.mat.color.setHex(gold[rank++]);
+      ring.trim.color.setHex(ring.leading ? 0xfffae0 : 0xf4c468);
+      ring.mat.opacity = ring.trim.opacity = ring.leading ? 1 : .88;
+    }
   }
 
   /** Rings the ball is passing through right now (each reported once). */
@@ -278,6 +300,7 @@ export class Gimmicks {
       if (ring.hit) continue;
       if (Math.hypot(ball.x - ring.p.x, ball.y - ring.p.y, ball.z - ring.p.z) < RING_R + 0.3) { ring.hit = true; got.push(ring); }
     }
+    if (got.length) this.highlightRings();
     return got;
   }
 
@@ -302,10 +325,12 @@ export class Gimmicks {
       if (ring.hit) {
         ring.t += dt;
         ring.mesh.scale.setScalar(1 + ring.t * 2.5);
-        ring.mat.opacity = ring.trim.opacity = Math.max(0, 0.95 - ring.t * 2.4);
+        ring.rim.opacity = ring.mat.opacity = ring.trim.opacity = Math.max(0, 0.95 - ring.t * 2.4);
         ring.mesh.visible = ring.mat.opacity > 0;
       } else {
-        ring.mesh.scale.setScalar(1 + Math.sin(time * 3 + ring.p.x) * 0.04);
+        const pulse = Math.sin(time * 3 + ring.p.x);
+        ring.mesh.scale.setScalar(1 + pulse * (ring.leading ? .045 : .018));
+        if (ring.leading) ring.mat.opacity = ring.trim.opacity = .98 + .02 * pulse;
       }
     }
     for (const pad of this.pads) {

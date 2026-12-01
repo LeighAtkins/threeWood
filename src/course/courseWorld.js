@@ -2,7 +2,7 @@ import { createGameRng } from '../core/rng.js';
 import { BIOMES } from './biomes.js';
 import { TILE_HALF, PLAY_HALF } from './holeDesigner.js';
 import {
-  smoothstep, lerp, pathLength, pathInfo, blobRadius, blobCovers, greenDistance, FRINGE_EDGE, laneRails,
+  smoothstep, lerp, pathLength, pathInfo, pathInfoInto, blobRadius, greenDistance, FRINGE_EDGE, laneRails,
 } from './shapes.js';
 
 /**
@@ -26,8 +26,8 @@ export const WATER_DRAWN = 1.2;
 const TEE_RADIUS = 4.6;   // room for a front row of four
 // The back tier of the tee: starts `back` m behind the tee point, drops `drop`
 // m over `ramp` m, runs `depth` m back and `half` m to either side
-const TEE_STEP = { back: 1.6, ramp: 1.2, drop: 0.7, depth: 9.6, half: 4.6 };
-const TEE_FINE = 1.25;   // grid spacing around the tee (the step needs a crisp edge)
+const TEE_STEP = { back: 1.1, ramp: 4.2, drop: 0.7, depth: 9.6, half: 4.6 };
+const TEE_FINE = 1.25;   // grid spacing around the tee (resolves the slope between rows)
 
 export function buildWorld(spec) {
   const biome = BIOMES[spec.biome];
@@ -120,84 +120,16 @@ export function buildWorld(spec) {
   });
   const bunkers = spec.bunkers.map((b) => ({ ...b }));
 
-  // Crazy golf: a flat table right up to the rails (which are real walls:
-  // see ballSim), the ground rising only outside them, and a hump across the
-  // whole width to roll over
   const channel = green.channel;
   const rails = channel ? laneRails(channel) : null;
-  const lane = (x, z) => {
-    const info = pathInfo(channel.pts, x, z);
-    const wall = 1.0 * smoothstep(rails.side + 0.15, rails.side + 1.2, info.dist);
-    const u = (info.along - shape.at * totalLen) / 3.2;
-    // (full height right to the rails, fading only under the bank outside them: a
-    // hump that sloped off sideways at the rail pinned balls against it, rolling for ever)
-    return wall + shape.hump * Math.exp(-u * u) * (1 - smoothstep(rails.side + 0.2, rails.side + 1.2, info.dist));
-  };
-  const greenSurface = (x, z) =>
-    greenY + tiltX * (x - green.x) + tiltZ * (z - green.z) +
-    green.undulation * noise(x * 0.055 + 200, z * 0.055 + 200) +
-    (channel ? lane(x, z) : 0);
-
-  /** Height with everything except bunkers (bunker floors reference this). */
-  const baseHeight = (x, z) => {
-    const info = pathInfo(path, x, z);
-    let h = ground(x, z, info);
-
-    for (const p of ponds) {
-      const dx = x - p.x, dz = z - p.z;
-      const d = Math.hypot(dx, dz);
-      if (d > p.r * 2.2) continue;
-      const edge = blobRadius(p, Math.atan2(dz, dx));
-      const bank = p.level + 0.22;
-      // Keep the banks above the waterline so the pond has a clean shore
-      const shore = Math.max(h, bank);
-      h = lerp(shore, h, smoothstep(edge * 1.25, edge * 1.6, d));
-      if (d < edge) h = lerp(p.level - 0.8, h, smoothstep(edge * 0.72, edge, d));
+  const crest = (shape?.at ?? .5) * totalLen;
+  const greenSurface = (x, z, along) => {
+    const plane = greenY + tiltX * (x - green.x) + tiltZ * (z - green.z);
+    if (channel) {
+      const u = (along - crest) / 3.2;
+      return plane + (shape?.hump || 0) * Math.exp(-u * u);
     }
-
-    const teeD = Math.hypot(x - spec.tee.x, z - spec.tee.z);
-    // A cliff-top tee is a proper platform, not a pimple
-    const teeOut = shape?.kind === 'drop' ? 5 : 2.2;
-    if (!green.channel && teeD < TEE_RADIUS * teeOut) h = lerp(teeY, h, smoothstep(TEE_RADIUS, TEE_RADIUS * teeOut, teeD));
-    if (!green.channel) { const st = stepAt(x, z); if (st) h = lerp(h, st.h, st.w); }
-
-    const gd = greenDistance(green, x, z);
-    if (gd < FRINGE_EDGE + greenBlend) {
-      h = lerp(greenSurface(x, z), h, smoothstep(FRINGE_EDGE, FRINGE_EDGE + greenBlend, gd));
-    }
-    return h;
-  };
-
-  // Bunkers are dished relative to the ground they sit on, so one cut into a
-  // bank never grows a wall you cannot splash out over.
-  const height = (x, z) => {
-    let h = baseHeight(x, z);
-    for (const b of bunkers) {
-      const dx = x - b.x, dz = z - b.z;
-      const d = Math.hypot(dx, dz);
-      if (d > b.r * 1.7) continue;
-      const edge = blobRadius(b, Math.atan2(dz, dx));
-      if (d >= edge) continue;
-      // Never dig into the putting surface
-      const keep = smoothstep(1.0, FRINGE_EDGE, greenDistance(green, x, z));
-      const t = smoothstep(edge * 0.4, edge, d);
-      h -= b.depth * (1 - t) * keep;
-    }
-    return h;
-  };
-
-  const surfaceType = (x, z, h) => {
-    const gd = greenDistance(green, x, z);
-    if (gd < 1) return ID.green;
-    if (gd < FRINGE_EDGE) return ID.fringe;
-    if (Math.hypot(x - spec.tee.x, z - spec.tee.z) < TEE_RADIUS) return ID.tee;
-    if (!green.channel && stepAt(x, z)?.onStep) return ID.tee;
-    // (water where it is drawn: the same edge the splash check uses)
-    for (const p of ponds) if (h < p.level + 0.04 && Math.hypot(x - p.x, z - p.z) < blobRadius(p, Math.atan2(z - p.z, x - p.x)) * WATER_DRAWN) return ID.water;
-    for (const b of bunkers) if (blobCovers(b, x, z)) return ID.bunker;
-    const info = pathInfo(path, x, z);
-    if (info.along >= spec.fairwayStart && info.dist <= fairwayHalfAt(info.along)) return ID.fairway;
-    return ID.rough;
+    return plane + green.undulation * noise(x * .055 + 200, z * .055 + 200);
   };
 
   // --- Grid axes: coarse everywhere, fine over the green, finer round the tee ---
@@ -218,10 +150,14 @@ export function buildWorld(spec) {
     return Float32Array.from(out);
   };
   const teeR = TEE_STEP.depth + 3;
-  // (a crazy-golf lane is flat felt between rails: it needs no 0.5 m grid, and is big)
-  const greenStep = green.channel ? 1.25 : FINE;
-  const xs = axis([band(green.x, green.size * 1.75, greenStep), band(spec.tee.x, teeR, TEE_FINE)]);
-  const zs = axis([band(green.z, green.size * 1.75, greenStep), band(spec.tee.z, teeR, TEE_FINE)]);
+  const greenBand = (key) => {
+    if (!channel) return band(green[key], green.size * 1.75, FINE);
+    const coords = channel.pts.map(p => p[key]);
+    const lo = Math.min(...coords), hi = Math.max(...coords);
+    return band((lo + hi) / 2, (hi - lo) / 2 + rails.side + 3, .625);
+  };
+  const xs = axis([greenBand('x'), band(spec.tee.x, teeR, TEE_FINE)]);
+  const zs = axis([greenBand('z'), band(spec.tee.z, teeR, TEE_FINE)]);
   const nx = xs.length, nz = zs.length;
 
   // Bucket lookup: world coord -> cell index in O(1)
@@ -245,13 +181,113 @@ export function buildWorld(spec) {
     return i;
   };
 
+  // Single-pass grid evaluation: compute pathInfo, greenDistance, ponds, and bunkers ONCE per vertex
+  // and cache pathAlong / pathDist so buildTerrainMesh skips recomputing pathInfo completely.
   const heights = new Float32Array(nx * nz);
   const types = new Uint8Array(nx * nz);
+  const pathAlong = new Float32Array(nx * nz);
+  const pathDist = new Float32Array(nx * nz);
+  const _info = { dist: 0, along: 0, across: 0 };
+  const teeOut = shape?.kind === 'drop' ? 5 : 2.2;
+  const teeOutR = TEE_RADIUS * teeOut;
+  const teeOutR2 = teeOutR * teeOutR;
+  const teeR2 = TEE_RADIUS * TEE_RADIUS;
+  const greenLimit = FRINGE_EDGE + greenBlend;
+  const pondData = ponds.map((p) => ({ p, r22_2: (p.r * 2.2) ** 2, r17_2: (p.r * 1.7) ** 2 }));
+  const bunkerData = bunkers.map((b) => ({ b, r17_2: (b.r * 1.7) ** 2 }));
+  const nPonds = pondData.length, nBunkers = bunkerData.length;
+  const teeX = spec.tee.x, teeZ = spec.tee.z;
+  const hasChannel = !!channel;
+
   for (let ix = 0; ix < nx; ix++) {
+    const x = xs[ix];
+    const rowOff = ix * nz;
     for (let iz = 0; iz < nz; iz++) {
-      const h = height(xs[ix], zs[iz]);
-      heights[ix * nz + iz] = h;
-      types[ix * nz + iz] = surfaceType(xs[ix], zs[iz], h);
+      const z = zs[iz];
+      const idx = rowOff + iz;
+      pathInfoInto(path, x, z, _info);
+      pathAlong[idx] = _info.along;
+      pathDist[idx] = _info.dist;
+
+      let h = ground(x, z, _info);
+
+      let inWater = false;
+      for (let pi = 0; pi < nPonds; pi++) {
+        const pd = pondData[pi];
+        const p = pd.p;
+        const dx = x - p.x, dz = z - p.z;
+        const d2 = dx * dx + dz * dz;
+        if (d2 > pd.r22_2) continue;
+        const d = Math.sqrt(d2);
+        const edge = blobRadius(p, Math.atan2(dz, dx));
+        const bank = p.level + 0.22;
+        const shore = h > bank ? h : bank;
+        h = lerp(shore, h, smoothstep(edge * 1.25, edge * 1.6, d));
+        if (d < edge) h = lerp(p.level - 0.8, h, smoothstep(edge * 0.72, edge, d));
+        if (!inWater && d < edge * WATER_DRAWN) inWater = p; // tentative; checked against final h below
+      }
+
+      const tdx = x - teeX, tdz = z - teeZ;
+      const teeD2 = tdx * tdx + tdz * tdz;
+      let st = null;
+      if (!hasChannel) {
+        if (teeD2 < teeOutR2) h = lerp(teeY, h, smoothstep(TEE_RADIUS, teeOutR, Math.sqrt(teeD2)));
+        st = stepAt(x, z);
+        if (st) h = lerp(h, st.h, st.w);
+      }
+
+      const gd = channel ? _info.dist / rails.side : greenDistance(green, x, z);
+      if (channel) {
+        // A level shoulder under the bumper keeps banks out of the putting
+        // physics. Beyond it, grade the surrounding landscape into the table.
+        const edge = _info.dist - rails.side;
+        if (edge < 8) h = lerp(greenSurface(x, z, _info.along), h, smoothstep(1, 8, edge));
+      } else if (gd < greenLimit) {
+        h = lerp(greenSurface(x, z, _info.along), h, smoothstep(FRINGE_EDGE, greenLimit, gd));
+      }
+
+      let inBunker = false;
+      for (let bi = 0; bi < nBunkers; bi++) {
+        const bd = bunkerData[bi];
+        const b = bd.b;
+        const dx = x - b.x, dz = z - b.z;
+        const d2 = dx * dx + dz * dz;
+        if (d2 > bd.r17_2) continue;
+        const d = Math.sqrt(d2);
+        const edge = blobRadius(b, Math.atan2(dz, dx));
+        if (d >= edge) continue;
+        inBunker = true;
+        const keep = smoothstep(1.0, FRINGE_EDGE, gd);
+        const t = smoothstep(edge * 0.4, edge, d);
+        h -= b.depth * (1 - t) * keep;
+      }
+
+      heights[idx] = h;
+
+      // Classify surface using already-computed distances
+      let surf;
+      if (gd < 1) surf = ID.green;
+      else if (gd < FRINGE_EDGE) surf = ID.fringe;
+      else if (!hasChannel && teeD2 < teeR2) surf = ID.tee;
+      else if (!hasChannel && st?.onStep) surf = ID.tee;
+      else {
+        let wet = false;
+        if (inWater) {
+          for (let pi = 0; pi < nPonds; pi++) {
+            const p = pondData[pi].p;
+            if (h < p.level + 0.04) {
+              const dx = x - p.x, dz = z - p.z;
+              const d2 = dx * dx + dz * dz;
+              if (d2 <= pondData[pi].r22_2 && Math.sqrt(d2) < blobRadius(p, Math.atan2(dz, dx)) * WATER_DRAWN) { wet = true; break; }
+            }
+          }
+        }
+        if (wet) surf = ID.water;
+        else if (inBunker) surf = ID.bunker;
+        else if (_info.along >= spec.fairwayStart && _info.dist <= fairwayHalfAt(_info.along)) surf = ID.fairway;
+        else surf = ID.rough;
+      }
+      types[idx] = surf;
     }
   }
 
@@ -284,7 +320,14 @@ export function buildWorld(spec) {
     let ix = cell(xs, lutX, x), iz = cell(zs, lutZ, z);
     if (x - xs[ix] > xs[ix + 1] - x) ix++;
     if (z - zs[iz] > zs[iz + 1] - z) iz++;
-    return SURFACE_IDS[types[ix * nz + iz]];
+    const index = ix * nz + iz;
+    if (channel && Math.abs(pathDist[index] - rails.side) < 1.25) {
+      const distance = pathInfoInto(channel.pts, x, z, _info).dist;
+      if (distance <= rails.side) return 'green';
+      if (distance <= rails.side * FRINGE_EDGE) return 'fringe';
+      if (types[index] === ID.green || types[index] === ID.fringe) return 'rough';
+    }
+    return SURFACE_IDS[types[index]];
   };
 
   const waterLevelAt = (x, z) => {
@@ -343,7 +386,7 @@ export function buildWorld(spec) {
 
   return {
     spec, biome,
-    xs, zs, nx, nz, heights, types,
+    xs, zs, nx, nz, heights, types, pathAlong, pathDist,
     heightAt, gradAt, surfaceAt, waterLevelAt,
     gravity: spec.gravity || 0, // (0: the usual; a room event can lower it)
     bouncy: spec.bouncy || 1, // (the Rubber Ball: bounces keep more)
@@ -376,7 +419,7 @@ export function aimTarget(world, x, z) {
     const turn = Math.abs(Math.atan2(ax * bz - az * bx, ax * bx + az * bz));
     // (on a crazy-golf lane every bend counts, however close)
     const ahead = world.spec.green.channel ? 2.5 : 45;
-    if (turn > 0.2 && walked > info.along + ahead) return { x: path[i].x, z: path[i].z, isPin: false };
+    if ((path[i].bend || turn > 0.2) && walked > info.along + ahead) return { x: path[i].x, z: path[i].z, isPin: false };
   }
   return { x: world.cup.x, z: world.cup.z, isPin: true };
 }

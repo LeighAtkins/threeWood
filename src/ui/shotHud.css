@@ -1,0 +1,67 @@
+.swing-instruction, .meter-input[hidden] { display: none; }
+
+#hud.swinging .meter[data-mode="swing"] {
+  box-sizing: border-box;
+  left: calc(var(--sal) + 12px);
+  right: calc(var(--sar) + 12px);
+  bottom: calc(var(--sab) + 130px);
+  width: auto;
+  max-width: 520px;
+  margin-inline: auto;
+  padding: 12px 15px 15px;
+  border-radius: 15px;
+  background: #10332d;
+  box-shadow: 0 3px 0 #081f1a, 0 6px 18px #071d1740;
+}
+.meter[data-mode="swing"] .swing-instruction {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.meter[data-mode="swing"] .swing-cue { font: 700 clamp(15px, 2.6vw, 19px)/1.2 system-ui, sans-serif; }
+.meter[data-mode="swing"] .swing-reading {
+  white-space: nowrap; color: #d3e7de; font-size: 13px; font-weight: 600;
+}
+.meter[data-mode="swing"] .flag-rail { display: none; }
+.meter[data-mode="swing"] .track { height: 22px; background: #28493e; border-color: #9bb9aa; }
+.meter[data-mode="swing"] .zone.good {
+  background: repeating-linear-gradient(125deg, #e3af4c 0 4px, #f3c76d 4px 8px);
+  box-shadow: inset 1px 0 #ffe2a0, inset -1px 0 #ffe2a0;
+}
+.meter[data-mode="swing"] .zone.pure { background: #ffe3a0; }
+.meter[data-mode="swing"].on-target .track { border-color: #ffe3a0; box-shadow: 0 0 0 1px #ffe3a0; }
+.meter[data-mode="swing"].strike-phase .line { background: #67501c; width: 2px; margin-left: -1px; }
+.meter[data-mode="swing"].strike-phase :is(.fill,.lock) { visibility: hidden; }
+.meter[data-mode="swing"] .marker { width: 5px; margin-left: -2.5px; background: white; box-shadow: 0 0 0 2px #132b23; }
+.meter[data-mode="swing"] .ideal::before { width: 6px; left: -3px; background: #ffe3a0; }
+.meter-input {
+  position: absolute; inset: 0; width: 100%; height: 100%;
+  pointer-events: auto; touch-action: manipulation; border-radius: inherit;
+}
+.meter-input:focus-visible { outline: 3px solid white; outline-offset: 3px; }
+#hud .swing-btn.pulse { animation: none; }
+.shot-plan .plan-steady {
+  width: 100%; margin-top: 5px; text-align: left;
+}
+.plan-steady::before { content: '○'; display: inline-block; width: 1.4em; }
+.shot-plan .plan-steady[aria-pressed="true"] { background: #ffe2a0; color: #273a29; }
+.plan-steady[aria-pressed="true"]::before { content: '✓'; }
+#hud.swinging .swing-btn.go { background: #ffd46a; color: #302511; box-shadow: 0 5px 0 #986c27, 0 8px 14px #173b2e44; }
+#hud.swinging .swing-btn.disabled { filter: none; opacity: 1; background: #264439; color: #d8e3d9; box-shadow: 0 4px 0 #182e28; }
+@media (orientation: landscape) and (min-width: 620px) {
+  #hud.swinging .meter[data-mode="swing"] {
+    width: min(53vw, 520px);
+    bottom: calc(var(--sab) + 17px);
+  }
+}
+@media (orientation: landscape) and (max-height: 520px) {
+  #hud.swinging .meter[data-mode="swing"] {
+    left: calc(var(--sal) + 12px); right: auto; bottom: calc(var(--sab) + 12px);
+    width: min(35vw, 350px); margin: 0; padding: 10px 12px 12px;
+  }
+  .meter[data-mode="swing"] .swing-instruction { flex-wrap: wrap; gap: 2px 10px; margin-bottom: 7px; }
+  .meter[data-mode="swing"] .swing-cue { font-size: 15px; }
+  .meter[data-mode="swing"] .swing-reading { font-size: 12px; }
+}

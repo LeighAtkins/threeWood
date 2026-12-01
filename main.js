@@ -1,15 +1,15 @@
 import { Game } from './src/game.js';
 
 const container = document.getElementById('container');
-new Game(container);
+const game = new Game(container);
 // The splash fades out once the first frames are on screen, rather than
 // blinking away to a half-drawn scene
 const splash = document.getElementById('loading');
 if (splash) {
-  requestAnimationFrame(() => requestAnimationFrame(() => {
+  game.camper.ready.then(() => requestAnimationFrame(() => requestAnimationFrame(() => {
     splash.classList.add('done');
     setTimeout(() => splash.remove(), 500);
-  }));
+  })));
 }
 
 // Offline play (installed to the home screen, or just a cached tab)

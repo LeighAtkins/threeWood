@@ -15,6 +15,7 @@
  */
 
 export const CARDS = {
+  treatbag: { e: '🦴', label: "Kuri's Treat Bag", blurb: 'Three extra treats for Kuri', kind: 'self', shop: true, treats: 3 },
   tailwind: { e: '🍃', label: 'Tailwind', blurb: 'A breeze at your back', kind: 'self', wind: 8 },
   bigcup:   { e: '🕳️', label: 'Bucket Cup', blurb: 'Your cup is half again as wide', kind: 'self', cup: 1.5 },
   boots:    { e: '🥾', label: 'Good Boots', blurb: 'Rough and sand cost half', kind: 'self', lieHalf: true },
@@ -23,6 +24,8 @@ export const CARDS = {
   tiny:     { e: '🤏', label: 'Tiny Cup', blurb: 'Their cup shrinks to a thimble', kind: 'mischief', cup: 0.72 },
   wobble:   { e: '🫨', label: 'The Wobbles', blurb: 'They sway about and their swing meter shakes', kind: 'mischief', tight: 1.5, wobble: true },
   // Only in Tabi's shop (never dealt)
+  relicReroll: { e: '↻', label: 'Draft Reroll', blurb: 'Gain +2 extra relic draft rerolls this round.', kind: 'self', shop: true, soloOnly: true },
+  mysteryRelic: { e: '🎁', label: 'Relic Crate', blurb: 'Open a bonus 3-card Relic Draft right now!', kind: 'self', shop: true, soloOnly: true },
   rocket:    { e: '🚀', label: 'Rocket Ball', blurb: 'Your full shots fly 12% further', kind: 'self', shop: true, power: 1.12 },
   moon:      { e: '🌙', label: 'Moon Ball', blurb: 'Your ball floats like it is on the moon', kind: 'self', shop: true, gravity: 0.6 },
   magnet:    { e: '🧲', label: 'Cup Magnet', blurb: 'Your cup is a bucket', kind: 'self', shop: true, cup: 1.45 },
@@ -34,9 +37,10 @@ export const CARDS = {
 
 /** Tabi the tanuki's stock and prices (★ points). Mischief only sells in a room. */
 export const SHOP = [
-  { id: 'rocket', price: 600 }, { id: 'moon', price: 500 }, { id: 'magnet', price: 700 }, { id: 'mulligan', price: 800 },
-  { id: 'fog', price: 450 }, { id: 'bouncy', price: 400 }, { id: 'backwards', price: 600 },
-  { id: 'rain', price: 400 }, { id: 'tiny', price: 500 }, { id: 'wobble', price: 400 },
+  { id: 'rocket', price: 3200 }, { id: 'moon', price: 2600 }, { id: 'magnet', price: 3600 }, { id: 'mulligan', price: 5200 },
+  { id: 'fog', price: 1800 }, { id: 'bouncy', price: 1400 }, { id: 'backwards', price: 2000 },
+  { id: 'rain', price: 1600 }, { id: 'tiny', price: 1900 }, { id: 'wobble', price: 1500 },
+  { id: 'treatbag', price: 3800 }, { id: 'relicReroll', price: 1800 }, { id: 'mysteryRelic', price: 4800 },
 ];
 
 const SELF = Object.keys(CARDS).filter((k) => CARDS[k].kind === 'self' && !CARDS[k].shop);
@@ -73,6 +77,7 @@ export function combine(ids, perk = null) {
     out.power *= c.power || 1;
     out.gravity *= c.gravity || 1;
     out.mulligan += c.mulligan || 0;
+    if (c.treats) out.treats = (out.treats || 0) + c.treats;
     out.fog ||= !!c.fog;
     out.bouncy *= c.bouncy || 1;
     out.backwards ||= !!c.backwards;
@@ -87,3 +92,5 @@ export function targetFor(board, id) {
   const i = board.indexOf(id);
   return i > 0 ? board[i - 1] : null;
 }
+
+export { deal as dealCards, combine as applyCards };

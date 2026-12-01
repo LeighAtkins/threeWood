@@ -17,6 +17,32 @@ import { courseTuning } from '../core/progression.js';
 
 export const TILE_HALF = 240;
 
+function roundLaneBends(pts) {
+  // Tangent arcs leave room for both sides of the bumper at the inside of a turn.
+  const out = [pts[0]];
+  for (let i = 1; i < pts.length - 1; i++) {
+    const a = pts[i - 1], b = pts[i], c = pts[i + 1];
+    const l1 = Math.hypot(b.x - a.x, b.z - a.z), l2 = Math.hypot(c.x - b.x, c.z - b.z);
+    const ux = (b.x - a.x) / l1, uz = (b.z - a.z) / l1;
+    const vx = (c.x - b.x) / l2, vz = (c.z - b.z) / l2;
+    const turn = Math.atan2(ux * vz - uz * vx, ux * vx + uz * vz);
+    const tangent = Math.tan(Math.abs(turn) / 2);
+    const setback = Math.min(6.7 * tangent, l1 * .48, l2 * .48);
+    const radius = setback / tangent, sign = Math.sign(turn);
+    const rx = uz * radius * sign, rz = -ux * radius * sign;
+    const cx = b.x - ux * setback - rx, cz = b.z - uz * setback - rz;
+    const steps = 2 * Math.ceil(Math.abs(turn) / .38);
+    for (let j = 0; j <= steps; j++) {
+      const angle = turn * j / steps, cos = Math.cos(angle), sin = Math.sin(angle);
+      const p = { x: cx + rx * cos - rz * sin, z: cz + rx * sin + rz * cos };
+      if (2 * j === steps) p.bend = true;
+      out.push(p);
+    }
+  }
+  out.push(pts[pts.length - 1]);
+  return out;
+}
+
 /**
  * Crazy golf: a long winding lane (90-130 m) of six to eight legs that snake
  * left and right, now and then doubling back, every bend rounded off. No
@@ -54,20 +80,7 @@ function lanePath(rng) {
       total += len;
     }
     if (!ok || total < 88 || total > 135) continue;
-    // Round every bend: the corner becomes a short chamfer either side of it
-    const out = [pts[0]];
-    for (let i = 1; i < pts.length - 1; i++) {
-      const a = pts[i - 1], b = pts[i], c = pts[i + 1];
-      const l1 = Math.hypot(b.x - a.x, b.z - a.z), l2 = Math.hypot(c.x - b.x, c.z - b.z);
-      const r = Math.min(4.5, l1 / 3, l2 / 3);
-      out.push({ x: b.x - ((b.x - a.x) / l1) * r, z: b.z - ((b.z - a.z) / l1) * r });
-      // (and a point on the curve between, so it reads as a bend, not a cut corner)
-      const mx = (b.x - ((b.x - a.x) / l1) * r + b.x + ((c.x - b.x) / l2) * r) / 2, mz = (b.z - ((b.z - a.z) / l1) * r + b.z + ((c.z - b.z) / l2) * r) / 2;
-      out.push({ x: (mx + b.x) / 2, z: (mz + b.z) / 2 });
-      out.push({ x: b.x + ((c.x - b.x) / l2) * r, z: b.z + ((c.z - b.z) / l2) * r });
-    }
-    out.push(pts[pts.length - 1]);
-    return out;
+    return roundLaneBends(pts);
   }
   return null;
 }   // half-width of the terrain tile
@@ -87,7 +100,7 @@ export const ARCHETYPES = {
   elevatedGreen: { label: 'The Tabletop',  blurb: 'A raised green. Short rolls all the way back.' },
   potBunkers:    { label: 'Postage Stamp', blurb: 'A tiny target ringed with sand.' },
   dunes:         { label: 'The Gauntlet',  blurb: 'Bunkers staggered all the way home.' },
-  islandGreen:   { label: 'The Island',    blurb: 'Nothing but green and water. Good luck.' },
+  islandGreen:   { label: 'The Island',    blurb: 'Carry the water and land on the island green.' },
   // Holes shaped by the land itself (spec.shape, built in courseWorld.js)
   lookout:       { label: 'The Lookout',   blurb: 'Tee off from the cliff top. It hangs for ever.' },
   skiJump:       { label: 'Ski Jump',      blurb: 'Downhill all the way. Let it fly.' },
@@ -98,7 +111,7 @@ export const ARCHETYPES = {
   gorge:         { label: 'The Gorge',     blurb: 'A creek at the bottom of a ravine. Carry it, or lay up short.' },
   punchbowl:     { label: 'The Punchbowl', blurb: 'Hit the bowl and it feeds to the flag.' },
   // Holes that play like something else entirely
-  minigolf:      { label: 'Crazy Golf',    blurb: 'Putter only, and you can hit it HARD: bank it off the rails, round the bends, over the hump.' },
+  minigolf:      { label: 'Crazy Golf',    blurb: 'Bank your putt off the rails to get around the bends.' },
 };
 
 /** Toys on the hole: something to aim at besides the flag (render/gimmicks.js). */
@@ -184,7 +197,7 @@ function layoutHole(rng, plan) {
     path = lanePath(rng) || (() => {
       // (the old lane, should the winding one never come right)
       const s = rng.sign(), a = rng.range(16, 20), b = rng.range(11, 15), c = rng.range(14, 18);
-      return [tee, { x: a, z: 0 }, { x: a + 10, z: s * b }, { x: a + 10 + c, z: s * (b + rng.range(-3, 3)) }, { x: a + 18 + c, z: s * 2.5 }];
+      return roundLaneBends([tee, { x: a, z: 0 }, { x: a + 10, z: s * b }, { x: a + 10 + c, z: s * (b + rng.range(-3, 3)) }, { x: a + 18 + c, z: s * 2.5 }]);
     })();
   } else if (archetype === 'doglegL' || archetype === 'doglegR' || archetype === 'cape') {
     const side = archetype === 'doglegL' ? 1 : archetype === 'doglegR' ? -1 : rng.sign();
@@ -257,6 +270,8 @@ function layoutHole(rng, plan) {
   // The lie of the land, for the holes that are about it
   let shape = null;
   switch (archetype) {
+    case 'islandGreen':
+    case 'overWater': shape = { kind: 'drop', h: 5 }; break;
     case 'lookout': shape = { kind: 'drop', h: rng.range(13, 17) }; greenside(); greenside(); break;
     case 'skiJump': shape = { kind: 'drop', h: rng.range(10, 13) }; addBunker(totalLen * 0.72, rng.sign() * (fairwayHalf + 5), rng.range(6, 8)); greenside(); break;
     case 'ascent': shape = { kind: 'climb', h: rng.range(7, 9.5) }; addBunker(totalLen * 0.6, rng.sign() * (fairwayHalf + 5), rng.range(6, 7)); greenside(); break;

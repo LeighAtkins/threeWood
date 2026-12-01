@@ -138,7 +138,7 @@ const DOME_FRAGMENT = /* glsl */`
   uniform vec3 uSunDir, uMoonDir, uLightDir;
   uniform mat3 uStarRot;
   uniform vec2 uDrift;
-  uniform float uStars, uAntiAmount, uCover, uMoon, uTime;
+  uniform float uStars, uAntiAmount, uCover, uMoon, uTime, uMist;
   varying vec3 vDir;
 
   float hash21(vec2 p) {
@@ -244,6 +244,10 @@ const DOME_FRAGMENT = /* glsl */`
       col = mix(col, cc, c * 0.9);
     }
 
+    if (uMist > .001 && uSunDir.y > -.06) {
+      float shaft = sin(dot(d, vec3(31., 15., 18.)) + uDrift.x);
+      col += uGlow * uMist * pow(sunDot, 7.) * (.08 + .1 * shaft * shaft) * low;
+    }
     // The rim of the dome is the fog, so the far hills dissolve into it
     col = mix(uFog, col, smoothstep(-0.012, 0.07, d.y));
 
@@ -295,7 +299,9 @@ export class Sky {
     this.drift = new THREE.Vector2();
     this.wind = new THREE.Vector2(0.004, 0.002);
 
+    this.baseCover = .45;
     this.uniforms = {
+      uMist: { value: 0 },
       uZenith: { value: this.look.zenith }, uMid: { value: this.look.mid },
       uHorizon: { value: this.look.horizon }, uFog: { value: this.look.fog },
       uGlow: { value: this.look.glow }, uDisc: { value: this.look.disc },
@@ -379,6 +385,8 @@ export class Sky {
     const { biome, spec } = world;
     // Underground: no sky at all, and the cave's own light (update, below)
     this.cave = !!biome.cave;
+    this.biomeId = biome.id;
+    this.distantFogScale = biome.distantFogScale ?? 1;
     this.dome.visible = !this.cave;
     this.ground.setHex(biome.hemiGround);
     this.haze.setHex(biome.haze);
@@ -386,11 +394,16 @@ export class Sky {
     const [lo, hi] = biome.cloud;
     // Cheap, stable variety: the same hole always has the same sky cover
     const k = Math.abs(Math.sin(spec.number * 12.9898 + spec.length * 0.37)) % 1;
-    this.uniforms.uCover.value = lo + (hi - lo) * k;
+    this.uniforms.uCover.value = this.baseCover = lo + (hi - lo) * k;
     this.wind.set(spec.wind.x, spec.wind.z).multiplyScalar(0.0011).addScalar(0.0015);
   }
 
   // --- Frame -----------------------------------------------------------------------
+
+  /** Set the live weather state before update samples the astronomical palette. */
+  applyWeather(weatherState) {
+    this.weather = weatherState;
+  }
 
   update(dt, time) {
     const now = this.now();
@@ -445,12 +458,46 @@ export class Sky {
     const fog = this.scene.fog;
     fog.color.copy(look.fog);
     fog.near = look.fogNear;
-    fog.far = look.fogFar;
+    fog.far = look.fogFar * (this.distantFogScale ?? 1);
     this.renderer.toneMappingExposure = look.exposure * (1 + 0.3 * this.night);
     this.dim = look.dim;
     this.tint.setRGB(1, 1, 1).lerp(look.hemi, this.night * 0.8).multiplyScalar(look.dim);
 
+    this.uniforms.uCover.value = this.baseCover;
+    this.uniforms.uMist.value = 0;
     if (this.cave) this.caveLight();
+    else if (this.weather) {
+      const w = this.weather;
+      const dark = w.skyDarken, haze = w.fogFactor, flash = w.lightningFlash;
+      const mist = w.mist ?? 0, clouds = w.overcast ?? 0, rain = w.rain ?? 0;
+      const air = this._a.setHex(0x9eafbd).lerp(this._b.setHex(0x869aad), .5 * rain).lerp(this._b.setHex(0xfbd39e), w.warmth ?? 0)
+        .multiplyScalar((1 - .76 * this.night) * (1 - .56 * dark));
+      look.zenith.lerp(air, dark * .83 + mist * .36 + clouds * .15).addScalar(flash * .65);
+      look.mid.lerp(air, dark * .86 + mist * .59 + clouds * .22).addScalar(flash * .75);
+      look.horizon.lerp(air, haze * .83).addScalar(flash * .72);
+      look.fog.lerp(air, haze * .85).addScalar(flash * .45);
+      look.cloud.lerp(air, dark * .5).multiplyScalar(1 - dark * .55);
+      look.cloudLit.lerp(air, dark * .85).addScalar(flash);
+      look.glow.multiplyScalar(1 - dark * .85);
+      look.disc.multiplyScalar(1 - dark * .85);
+      this.uniforms.uCover.value += (1 - this.baseCover) * Math.min(1, dark + clouds * .38 + rain * .12);
+      this.uniforms.uMist.value = w.mist ?? 0;
+      this.sun.intensity = this.sun.intensity * (1 - .8 * dark - .32 * clouds) + flash * 2;
+      this.hemi.intensity = this.hemi.intensity * (1 - .26 * dark) + .18 * rain + flash * .8;
+      this.hemi.groundColor.lerp(this._b.setHex(0x9098a3), .26 * rain);
+      // A cloud deck diffuses the sun into a broad fill. Keep upward-facing
+      // grass cool and the shaded sides of trees readable above the fog line.
+      const cloudFill = Math.min(1, dark + .48 * clouds);
+      const warmFill = this.biomeId === 'volcano' || this.biomeId === 'autumn';
+      this.hemi.intensity = Math.max(this.hemi.intensity, cloudFill * (1.75 - .4 * this.night));
+      this.sun.intensity = Math.max(this.sun.intensity, cloudFill * (.85 - .55 * this.night));
+      this.hemi.color.lerp(this._b.setHex(warmFill ? 0xffdfbd : 0xdceaf7), cloudFill * .48);
+      this.hemi.groundColor.lerp(this._b.setHex(warmFill ? 0xc69a7a : 0xa5ae94), cloudFill * .52);
+      look.fog.lerp(this._b.setHex(0x869eb4).multiplyScalar(1 - .65 * this.night), .33 * rain);
+      fog.color.copy(look.fog);
+      fog.near = Math.max(32, fog.near * (1 - .68 * haze));
+      fog.far = Math.max(245, fog.far * (1 - .60 * haze - .035 * mist));
+    }
     // A Fog Bank: thick grey air close in (the aim line still shows the way)
     if (this.fogBank > 0) {
       this.scene.fog.color.lerp(this._a.setHex(0xb8c0c8), 0.8);
@@ -466,7 +513,8 @@ export class Sky {
       this.sun.intensity *= 1 - 0.45 * this.gloom;
       this.renderer.toneMappingExposure *= 1 - 0.12 * this.gloom;
       this.scene.fog.color.lerp(this._a.setHex(0x6a7480), 0.5 * this.gloom);
-      this.scene.fog.far *= 1 - 0.35 * this.gloom;
+      const dimmedFar = fog.far * (1 - .35 * this.gloom);
+      fog.far = this.weather && !this.cave && !this.fogBank ? Math.max(220, dimmedFar) : dimmedFar;
     }
 
     // Dome
@@ -489,14 +537,14 @@ export class Sky {
    */
   caveLight() {
     this.night = 0.7;
-    this.lightDir.set(0.22, 1, 0.14).normalize();
-    this.lightColor.setHex(0xffeccc);
+    this.lightDir.set(0.42, 1, 0.24).normalize();
+    this.lightColor.setHex(0xffdfba);
     this.sun.color.copy(this.lightColor);
-    this.sun.intensity = 1.05;
+    this.sun.intensity = 1.0;
     this.hemi.color.setHex(0x6a8aa8);
     // (the course throws its green light back up onto the roof)
     this.hemi.groundColor.setHex(0x5a7a6a);
-    this.hemi.intensity = 1.4;
+    this.hemi.intensity = 1.0;
     const fog = this.scene.fog;
     fog.color.setHex(0x1c3440);
     fog.near = 50;

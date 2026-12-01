@@ -145,3 +145,8 @@ export function newHoleLog(par) {
     pures: 0, longestDrive: 0, dirty: false,
   };
 }
+
+/** Update once per completed hole, using the tee-shot fairway result. */
+export function nextFairwayStreak(streak, fairway) {
+  return fairway ? Math.max(0, Math.trunc(streak || 0)) + 1 : 0;
+}

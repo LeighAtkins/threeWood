@@ -1,5 +1,7 @@
 import { defineConfig } from 'vite';
 import { execSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 
 // Which build this is: friends in a room must be running the same one
 function buildId() {
@@ -8,8 +10,17 @@ function buildId() {
   try { return execSync('git rev-parse --short HEAD').toString().trim(); } catch { return 'dev'; }
 }
 
+// The skin, its joint map and the separate driver clip must reach cached clients together.
+const golferHash = createHash('sha256');
+for (const file of ['golfer.glb', 'golfer.json', 'driver.glb']) {
+  golferHash.update(readFileSync(new URL('./public/models/golfer/' + file, import.meta.url)));
+}
+
 export default defineConfig({
-  define: { __BUILD__: JSON.stringify(buildId()) },
+  define: {
+    __BUILD__: JSON.stringify(buildId()),
+    __GOLFER_REVISION__: JSON.stringify(golferHash.digest('hex').slice(0, 12)),
+  },
   server: {
     open: false,
     port: 3000, // Set a specific port

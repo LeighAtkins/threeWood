@@ -2,19 +2,21 @@ import { reportPlay } from './core/engagement.js';
 import * as THREE from 'three';
 import { createGameRng, getSeedFromUrl, generateSeed, cleanSeed } from './core/rng.js';
 import {
-  createBall, copyBall, placeBall, launchBall, puttBall, stepBall, SIM_DT, BALL_R, CUP_R, flatWorld,
+  createBall, copyBall, placeBall, launchBall, puttBall, stepBall, simulate, SIM_DT, BALL_R, CUP_R, CUP_CAPTURE_SPEED, flatWorld,
 } from './core/ballSim.js';
 import { classify } from './core/happenings.js';
+import { RELICS, recordRelicTrigger, bounceOffWater, createRunState, shouldDraftAfterHole, draftOpportunities, rollRelicDraft, activeSynergies, computeRelicMods } from './core/relics.js';
+import { WeatherSystem } from './render/weather.js';
 import { CARDS } from './core/cards.js';
 import { pathLength, pathInfo } from './course/shapes.js';
 import { buildCave, updateCave } from './render/cave.js';
 import { makeRainCloud, updateRainCloud } from './render/gags.js';
 // (a mouse: a PC, with a keyboard to aim with)
 const FINE_POINTER = typeof matchMedia === 'function' && matchMedia('(pointer: fine)').matches;
-import { eventFor, withEvent } from './core/events.js';
-import { CLUBS, PUTTER, autoSelectClub, clubAllowed, distanceAt, lieFor, powerFor } from './core/clubs.js';
+import { eventFor, withEvent, soloTwistFor } from './core/events.js';
+import { CLUBS, PUTTER, autoSelectClub, clubAllowed, distanceAt, lieFor, powerFor, speedAt } from './core/clubs.js';
 import {
-  createSwing, startSwing, swingClick, swingStep, strikeFromTiming, describeStrike, markerToPercent, SWING,
+  createSwing, startSwing, swingClick, swingStep, strikeInGoodWindow, strikeFromTiming, describeStrike, markerToPercent, SWING,
 } from './core/swing.js';
 import {
   buildLaunch, powerForRest, powerForCarry, carryPoint, previewShot, previewPutt, puttSpeedFor, puttMeterMax, puttSpeedAt, slopeAlong,
@@ -23,22 +25,23 @@ import { designHole, roundHoles, ARCHETYPES, ROUND_PLAN, GIMMICKS } from './cour
 import { buildWorld, aimTarget, teeSlot } from './course/courseWorld.js';
 import { BIOMES } from './course/biomes.js';
 import { buildTerrainMesh } from './render/terrainMesh.js';
-import { buildScenery, updateScenery, updateFlag, disposeGroup, setSceneryViewport, buildRain } from './render/scenery.js';
+import { buildScenery, updateScenery, updateFlag, disposeGroup, setSceneryViewport } from './render/scenery.js';
+import { DriverRecording, createDriverReplay } from './render/driverReplay.js';
 import { Effects } from './render/effects.js';
 import { Sky } from './render/sky.js';
 import { CameraRig } from './render/cameraRig.js';
 import { ClubRig, CAMPER_CLUB_SIZE, CAMPER_SCALE } from './render/club.js';
 import {
-  playerLevel, assistsFor, nextHeat, difficultyPips, caddieTip, challengeFor, newHoleLog,
+  playerLevel, assistsFor, nextFairwayStreak, nextHeat, difficultyPips, caddieTip, challengeFor, newHoleLog,
 } from './core/progression.js';
 import { Hud, scoreName } from './ui/hud.js';
 import { Fishing } from './ui/fishing.js';
 import { CookHud } from './ui/cookHud.js';
 import { Grill } from './render/grill.js';
-import { Camper, GRIP } from './render/camper.js';
-import { buildCampsite } from './render/campsite.js';
+import { Camper, updateCreatorContactShadow } from './render/camper.js';
+import { buildCampsite, campsiteYaw } from './render/campsite.js';
 import { CamperUi } from './ui/camperUi.js';
-import { loadCamp, bump } from './core/camp.js';
+import { DOG_BANDANAS, loadCamp, bump } from './core/camp.js';
 import { NetPlay } from './net/netplay.js';
 import { buildNightGlow, updateNightGlow } from './render/nightGlow.js';
 import { buildDressing } from './render/dressing.js';
@@ -51,10 +54,21 @@ import { pixelTexture } from './render/textures.js';
 import { Audio } from './audio.js';
 import { Music } from './music.js';
 
+import { islandRecord, finishIslandRound } from './core/islandRecord.js';
+
 const SAVE_KEY = 'threewood.save.v2';
 const BEST_KEY = 'threewood.best.v2';
 const HINT_KEY = 'threewood.hints.v2';
 const DAILY_KEY = 'threewood.daily.v1';
+function glanceWeight(time, start, hold, end) {
+  return THREE.MathUtils.smoothstep(time, start, start + .38) * (1 - THREE.MathUtils.smoothstep(time, hold, end));
+}
+
+function islandDate() {
+  const invite = new URLSearchParams(location.search).get('island');
+  return /^\d{4}-\d{2}-\d{2}$/.test(invite) ? invite : new Date().toISOString().slice(0, 10);
+}
+
 const CAMP_KEY = 'threewood.camp.v1';
 const STEADY_KEY = 'threewood.steady.v1';
 
@@ -76,6 +90,10 @@ const store = {
 
 const feet = (yards) => Math.max(1, Math.round(yards * 3));
 
+export function ballLightIntensity(night, green, biome) {
+  return Math.min(night * (green ? 1.6 : 7), biome === 'cave' ? 2.5 : Infinity);
+}
+
 /**
  * The game: owns the scene, the round, and the per-shot state machine.
  *
@@ -94,24 +112,50 @@ export class Game {
     this.sky = new Sky({ scene: this.scene, renderer: this.renderer, sun: this.sun, hemi: this.hemi, lowDetail: this.coarse });
 
     this.effects = new Effects(this.scene);
+    // Mask the whole preview while preserving each object's current shot/putt visibility.
+    this.aimOverlay = new THREE.Group();
+    const fx = this.effects;
+    this.aimOverlay.add(fx.aimArc.line, fx.aimOutline.line, fx.puttLine.line, fx.puttOutline.line, fx.rollLine.line,
+      fx.ring, fx.ghost, fx.beads.mesh);
+    this.scene.add(this.aimOverlay);
     this.clubRig = new ClubRig(this.scene);
+    this._swingZoom = 0;
+    this._dogFocusWeight = 0;
     this.follow = null; // follow-through animation after a strike
     this.audio = new Audio();
+    this.weather = new WeatherSystem(this.scene, { coarse: this.coarse });
+    this.weather.onThunder = delaySec => this.audio.playThunder(delaySec);
     this.music = new Music(this.audio);
     this.hud = new Hud({
+      onPetDog: () => this.petDog(),
+      onGiveTreat: () => this.giveDogTreat(),
+      onUiClick: () => this.audio.playUiClick(),
+      onUiHover: () => this.audio.playUiHover(),
       onSwingDown: () => this.swingDown(),
       onSwingUp: () => this.swingUp(),
       onClub: (dir) => this.cycleClub(dir),
+      onShotPlan: () => this.toggleShotPlan(),
+      onSteady: () => this.toggleSteadyMeter(),
+      onPlanStep: dir => this.adjustLength(0, dir),
+      onPuttContinue: () => this.continueAfterPutt(),
       onMenu: () => this.openMenu(),
       onStart: (choice) => this.startFromTitle(choice),
+      onTeeOff: () => { if (this.state === 'intro') this.endIntro(); },
       onMusic: () => this.toggleMusic(),
     });
     this.fishing = new Fishing(this.hud.root, this.hud.layer);
     this.grill = new Grill(this.scene);
     // The player's camper, the things they have earned, and somewhere to sit
     this.camp = loadCamp(store.get(CAMP_KEY));
-    this.camper = new Camper(this.camp.look);
+    this.camper = new Camper(this.camp.look, { renderer: this.renderer });
     this.camper.group.visible = false;
+    this.camper.ready?.then(() => {
+      if (!this.camper.imported) return;
+      const was = this.camper.group.visible;
+      this.camper.group.visible = true;
+      try { this.renderer.compile(this.scene, this.camera); } catch { /* best effort */ }
+      this.camper.group.visible = was;
+    });
     this.campsite = buildCampsite();
     this.campsite.visible = false;
     this.scene.add(this.camper.group, this.campsite);
@@ -129,7 +173,18 @@ export class Game {
     this.cookHud = new CookHud(this.hud.root, this.hud.layer, () => this.eatFish());
     // Things to do between shots: a dog, mushrooms to gather, stones to skip,
     // and a hot pot at the end of the round
+    this.camp.dog = true;
     this.dog = new Dog(this);
+    this.dog.setBandana(DOG_BANDANAS[this.camp.look.dogBandana].color);
+    window.addEventListener('pagehide', event => {
+      this.audio.setAmbienceVisible(false);
+      if (event.persisted) return;
+      this.effects?.dispose?.();
+      this.weather.dispose();
+      this.dog.dispose();
+      this.audio.stopAmbience();
+    });
+    window.addEventListener('pageshow', () => this.audio.setAmbienceVisible(!document.hidden));
     this.forage = new Forage(this);
     this.nabe = new Nabe(this);
     this.skip = new Skip(this);
@@ -147,6 +202,7 @@ export class Game {
     // Steady mode: for a jumpy bus. The meters pause where the tap belongs,
     // run slower, forgive more, and ignore the jitter of a bumped finger
     this.steady = !!store.get(STEADY_KEY);
+    this.hud.setSteadyMeter(this.steady);
     this.hints = { swing: 0, putt: 0, spin: 0, fish: 0, cook: 0, ...(store.get(HINT_KEY) || {}) };
 
     this.seedPinned = !!getSeedFromUrl();
@@ -157,6 +213,7 @@ export class Game {
     window.addEventListener('resize', () => this.resize());
     window.addEventListener('orientationchange', () => setTimeout(() => this.resize(), 200));
     document.addEventListener('visibilitychange', () => {
+      this.audio.setAmbienceVisible(!document.hidden);
       this.clock.getDelta();
       if (document.visibilityState !== 'visible') return;
       if (this.round) this.keepAwake();
@@ -184,7 +241,8 @@ export class Game {
 
   initRenderer() {
     const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
-    this.pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
+    this.qualityPixelCap = 2;
+    this.pixelRatio = Math.min(window.devicePixelRatio || 1, this.qualityPixelCap);
     renderer.setPixelRatio(this.pixelRatio);
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.12;
@@ -256,6 +314,15 @@ export class Game {
       new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.3, depthWrite: false }));
     this.blob.renderOrder = 2;
     this.scene.add(this.blob);
+    const contactCanvas = document.createElement('canvas');
+    contactCanvas.width = contactCanvas.height = 32;
+    const pen = contactCanvas.getContext('2d'), gradient = pen.createRadialGradient(16,16,0,16,16,16);
+    gradient.addColorStop(0,'rgba(6,18,12,.78)'); gradient.addColorStop(.32,'rgba(6,18,12,.66)'); gradient.addColorStop(1,'rgba(6,18,12,0)');
+    pen.fillStyle = gradient; pen.fillRect(0,0,32,32);
+    this.camperShadow = new THREE.Mesh(new THREE.PlaneGeometry(.95,.68).rotateX(-Math.PI/2),
+      new THREE.MeshBasicMaterial({map:new THREE.CanvasTexture(contactCanvas),opacity:.62,transparent:true,depthWrite:false}));
+    this.camperShadow.renderOrder = 2;
+    this.scene.add(this.camperShadow);
     this.ballScale = 1.4;
     this.sink = 0;
     // A soft halo in flight, so a ball against the sky reads at 200 yards
@@ -276,6 +343,8 @@ export class Game {
     let drag = null;
     c.addEventListener('pointerdown', (e) => {
       this.audio.unlock();
+      if (this.state === 'aim') this.cancelDogFocus();
+      if (this.state === 'nabe') this.nabe.moveLadle(e.clientX, e.clientY, true);
       drag = { id: e.pointerId, x: e.clientX, y: e.clientY, sx: e.clientX, sy: e.clientY, t: performance.now(), moved: 0, axis: null, len0: this.putting ? this.puttPct : this.wantDist };
       // A finger on Kuri's stick: this drag throws it, it does not turn the aim
       if (this.state === 'aim' && !this.paused && this.dog.grabStick(e.clientX, e.clientY)) drag.stick = true;
@@ -305,8 +374,9 @@ export class Game {
       } else if (this.state === 'creator') {
         // Turn the camper round to look at the back of the outfit
         this.camper.group.rotation.y += dx * 0.012;
+        this.creatorTargetYaw = this.camper.group.rotation.y;
       } else if (this.state === 'nabe') {
-        this.nabe.stir(Math.hypot(dx, e.clientY - prevY) / Math.max(320, Math.min(window.innerWidth, 900)));
+        this.nabe.moveLadle(e.clientX, e.clientY);
       } else if (this.state === 'cook') {
         this.grill.turn(dx / Math.max(320, Math.min(window.innerWidth, 900)));
         if (this.grill.spin > 0.3) this.cookHud.hideCue();
@@ -314,6 +384,11 @@ export class Game {
     });
     const end = (e) => {
       if (!drag || drag.id !== e.pointerId) return;
+      if (this.state === 'nabe') {
+        this.nabe.grabbed = false;
+        drag = null;
+        return;
+      }
       const held = performance.now() - drag.t;
       const tap = drag.moved < 12 && held < 400;
       const dy = e.clientY - drag.sy, dx = e.clientX - drag.sx;
@@ -322,7 +397,7 @@ export class Game {
       // a friend's ball in the air, or a flick back from watching, is a swipe)
       const quick = Math.abs(dy) > 70 && Math.abs(dy) > Math.abs(dx) * 1.6;
       const flick = quick && (this.state !== 'aim' || (held < 260 && (this.net.watching || this.net.flyingFriend())));
-      if (flick && this.state === 'aim') { if (this.putting) this.puttPct = drag.len0; else this.wantDist = drag.len0; this.planDirty = true; this.previewUntil = 0; }
+      if (flick && this.state === 'aim') { if (this.putting) this.puttPct = drag.len0; else this.wantDist = drag.len0; this.planDirty = true; }
       const stick = drag.stick;
       drag = null;
       if (stick) { if (tap) this.dog.tapStick(e.clientX, e.clientY); else this.dog.flickStick(dx, dy, held); return; }
@@ -343,9 +418,9 @@ export class Game {
     }
 
     this.keys = {};
+    const nativeControl = 'input, textarea, .draft button, .kuri-dock button, .nabe button, .nabe-card button, .lake-game button, .round-title button, summary, .hole-flyover button, .card.result button, .summary-card button, .putt-continue, .meter-input';
     window.addEventListener('keydown', (e) => {
-      // (typing a room code is not aiming)
-      if (e.target?.closest?.('input, textarea')) return;
+      if (e.target?.closest?.(nativeControl)) return;
       if (['KeyW', 'KeyA', 'KeyS', 'KeyD'].includes(e.code) && this.state === 'aim') e.preventDefault();
       if (e.repeat) return;
       this.keys[e.code] = true;
@@ -361,7 +436,7 @@ export class Game {
     window.addEventListener('blur', () => { for (const k of Object.keys(this.keys)) this.keys[k] = false; });
     window.addEventListener('keyup', (e) => {
       this.keys[e.code] = false;
-      if (e.code === 'Space' || e.code === 'Enter') this.swingUp();
+      if ((e.code === 'Space' || e.code === 'Enter') && !e.target?.closest?.(nativeControl)) this.swingUp();
     });
   }
 
@@ -375,9 +450,24 @@ export class Game {
     const show = (o) => { if (o && !o.visible) { o.visible = true; hidden.push(o); } };
     for (const o of this.net.others.map.values()) { show(o.camper.group); show(o.club.group); for (const c of o.club.group.children) c.traverse(show); show(o.ball); }
     show(this.dog.group); show(this.clubRig.group); show(this.camper.group);
+    const restoredCounts = [];
+    if (!this._fxPrecompiled) {
+      this._fxPrecompiled = true;
+      show(this.ballMesh); show(this.ballGlow); show(this.blob); show(this.nightGlow);
+      const fx = this.effects;
+      for (const rib of [fx.aimArc, fx.puttLine, fx.rollLine]) {
+        show(rib.line);
+        if (rib.geometry && rib.geometry.instanceCount === 0) {
+          restoredCounts.push(rib.geometry);
+          rib.geometry.instanceCount = 1;
+        }
+      }
+      show(fx.comet.mesh); show(fx.beads.mesh); show(fx.ring); show(fx.ghost);
+    }
     // A real draw, not just a compile: that also uploads every mesh's buffers.
     // (It is drawn over at once; the hole card hides it anyway.)
     try { this.renderer.compile(this.scene, this.camera); this.renderer.render(this.scene, this.camera); } catch { /* best effort */ }
+    for (const g of restoredCounts) g.instanceCount = 0;
     for (const o of hidden) o.visible = false;
   }
 
@@ -392,8 +482,15 @@ export class Game {
 
   resize() {
     const w = window.innerWidth, h = window.innerHeight;
+    const desiredRatio = Math.max(window.devicePixelRatio || 1, w < h ? 1.35 : 1);
+    const ratio = Math.min(this.qualityPixelCap, desiredRatio);
+    if (ratio !== this.pixelRatio) {
+      this.pixelRatio = ratio;
+      this.renderer.setPixelRatio(ratio);
+    }
     this.renderer.setSize(w, h);
     this.rig.setAspect(w / h);
+    if (this.state === 'creator' && this.camper?.look.model === 'golfer') { this.camera.fov = 35;this.camera.updateProjectionMatrix(); }
     this.effects.resize(w, h, this.pixelRatio);
     setSceneryViewport(h * this.pixelRatio);
   }
@@ -403,10 +500,18 @@ export class Game {
   // ===========================================================================
 
   showTitle() {
+    this.driverRecording = this.lastDrive = null;
     this.setState('title');
     this.round = null;
     this.hud.setPlayVisible(false);
+    this.dog.endInteraction();
+    this.dog.consumeHoleBuff();
+    this.dog.placed = false;
+    this.mods = this.relicMods = null;
+    this.gags({});
     this.loadWorld(designHole(this.seed, 1));
+    const { kind } = this.weather.getState();
+    this.weather.setWeather(['storm', 'rain'].includes(kind) ? 'breezy' : kind, { immediate: true, lock: true });
     this.ballMesh.visible = this.blob.visible = false;
     // Where the camper stands for the title shot: on the green, short of the flag
     {
@@ -418,20 +523,29 @@ export class Game {
     const saved = store.get(SAVE_KEY);
     const usable = saved && !saved.net && cleanSeed(saved.seed) && saved.index < saved.holes.length;
     this.hud.showTitle({
+      islandDate: islandDate(),
+      islandBest: islandRecord(store.get('threewood.island.best')?.[islandDate()])?.score,
+      sharedCourse: this.seedPinned,
       saved: usable ? { hole: saved.index + 1, total: saved.scores.reduce((s, h) => s + h.strokes - h.par, 0) - 2 * (saved.gold || 0) } : null,
       best: store.get(BEST_KEY),
       daily: store.get(DAILY_KEY)?.[dailySeed()] ?? null,
       seed: this.seed,
       music: this.music.enabled,
       sky: this.sky.describe(),
+      weather: this.weather.getState(),
     });
     this.rig.cut();
   }
 
-  startFromTitle(choice) {
+  startFromTitle(choice, challengeDate = islandDate()) {
     this.audio.unlock();
     this.audio.tap();
     if (choice === 'fishing') { this.practiceFishing(() => this.showTitle()); return; }
+    if (choice === 'hotpot') {
+      this.pitchCamp(this.world.tee);
+      this.startNabe(() => this.showTitle(), true);
+      return;
+    }
     if (choice === 'grill') { this.startCooking(() => this.showTitle()); return; }
     if (choice === 'camper') { this.openCreator(); return; }
     if (choice === 'friends') { this.net.openLobby(); return; }
@@ -440,15 +554,19 @@ export class Game {
       this.seed = saved.seed;
       this.round = saved;
     } else {
-      if (choice === 'daily') {
+      if (choice === 'island') {
+        this.seed = 'ISLAND-' + challengeDate;
+      } else if (choice === 'daily') {
         this.seed = dailySeed();
       } else if (!this.seedPinned && saved && saved.seed === this.seed) {
         // Abandoning a round: grow a new course rather than replaying it
         this.seed = generateSeed();
       }
-      const length = choice === 'daily' ? 18 : Number(choice);
+      const length = choice === 'daily' ? 18 : choice === 'island' ? 3 : Number(choice);
       this.round = {
+        run: createRunState(this.seed),
         daily: choice === 'daily',
+        island: choice === 'island' ? this.seed.slice(7) : null,
         seed: this.seed,
         length,
         holes: roundHoles(length),
@@ -461,10 +579,16 @@ export class Game {
       store.set(SAVE_KEY, this.round);
       if (!this.manual) reportPlay('round-started', this.round);
     }
+    if (this.round.island && this.round.islandTarget === undefined) {
+      this.round.islandTarget = islandRecord(store.get('threewood.island.best')?.[this.round.island]);
+    }
     this.rng = createGameRng(`${this.seed}:play:${Date.now()}`).rng;
     this.hud.clearLayer();
     this.keepAwake();
-    this.dip(() => this.startHole());
+    this.round.run ||= createRunState(this.seed);
+    this.saveRoundProgress();
+    if (this.round.pendingDraft != null) this.openRelicDraft(() => this.dip(() => this.startHole()));
+    else this.dip(() => this.startHole());
   }
 
   /**
@@ -528,13 +652,18 @@ export class Game {
   }
 
   /** Swap in a new hole's world, mesh and scenery. */
-  loadWorld(spec) {
+  loadWorld(spec, mods = {}) {
     if (this.terrain) {
       this.scene.remove(this.terrain, this.scenery.group);
       disposeGroup(this.terrain);
       disposeGroup(this.scenery.group);
     }
     this.world = buildWorld(spec);
+    this.weather.forHole(spec.biome, this.seed, this.round?.index ?? 0, { forcedRain: mods.rain, forcedFog: mods.fog });
+    this.weatherNotifyAt = 0;
+    this.weatherKey = null;
+    this.baseSlick = this.world.slick;
+    this.baseCupRadius = this.world.cup.r || CUP_R;
     this.terrain = buildTerrainMesh(this.world);
     this.scenery = buildScenery(this.world, { lowDetail: this.coarse });
     this.scene.add(this.terrain, this.scenery.group);
@@ -552,11 +681,109 @@ export class Game {
     this.effects.hideAim();
     this.effects.beads.hide();
     this.effects.clearTrail();
+    const dx = spec.pin.x - spec.tee.x, dz = spec.pin.z - spec.tee.z, length = Math.hypot(dx, dz) || 1;
+    this.holeDirX = dx / length;
+    this.holeDirZ = dz / length;
     this.env = { windX: spec.wind.x, windZ: spec.wind.z };
   }
 
+  getRelicMods(shotType) {
+    const { index, scores, run } = this.round;
+    const last = scores[index - 1];
+    return computeRelicMods(run.relics, { holeIndex: index, shotType, streak: run.streak,
+      previousToPar: last ? last.strokes - last.par : 0, waterSkipUsed: this.waterSkipUsed });
+  }
+
+  openRelicDraft(onDone) {
+    const round = this.round, run = round.run, holeIndex = round.pendingDraft;
+    this.setState('draft');
+    run.rerolls ??= 1;
+    const discarded = round.discardedDraft;
+    const rerollCount = discarded ? 1 : 0;
+    const remainingGimmicks = round.holes?.slice(round.index).map(number => ROUND_PLAN[number - 1]?.gimmick);
+    const number = round.holes?.[round.index];
+    const next = number && designHole(round.seed, number);
+    const opportunities = next && draftOpportunities(next, BIOMES[next.biome].liquid);
+    const nextHole = next && `Up next · ${ARCHETYPES[next.archetype].label} · Par ${next.par}`;
+    const choices = rollRelicDraft(this.seed, holeIndex, { ...run, excluded: discarded }, 3, rerollCount, { remainingGimmicks, opportunities });
+    const purchased = !!round.mysteryDraft;
+    const current = () => this.round === round && !!round.mysteryDraft === purchased && round.pendingDraft === holeIndex &&
+      round.discardedDraft === discarded;
+    const finish = id => {
+      if (!current()) return;
+      if (id && !choices.some(choice => choice.id === id)) return;
+      run.seen = [...new Set([...run.seen, ...choices.map(choice => choice.id)])];
+      if (id) {
+        run.relics.push(id);
+        this.audio.playRelicPick(RELICS[id].rarity);
+        this.music.playStinger('relic');
+      }
+      if (purchased) {
+        if (!round.mysteryDraft.scheduled) delete round.pendingDraft;
+        delete round.mysteryDraft;
+      } else {
+        run.holesDrafted.push(holeIndex);
+        delete round.pendingDraft;
+      }
+      delete round.discardedDraft;
+      this.hud.setRelics(run.relics, activeSynergies(run.relics));
+      this.saveRoundProgress();
+      if (purchased && round.pendingDraft != null) this.openRelicDraft(onDone);
+      else onDone();
+    };
+    this.hud.showRelicDraft({ holeIndex, nextHole, choices, activeRelics: run.relics,
+      rerollsLeft: run.rerolls, onReroll: () => {
+        if (!current() || !run.rerolls) return;
+        run.rerolls--;
+        round.discardedDraft = choices.map(choice => choice.id);
+        run.seen = [...new Set([...run.seen, ...round.discardedDraft])];
+        this.saveRoundProgress();
+        this.openRelicDraft(onDone);
+      }, activeSynergies: activeSynergies(run.relics), onPick: finish, onSkip: () => finish(null) });
+  }
+
+  applyWeatherPhysics(ws) {
+    const { world, mods, relicMods: relic } = this;
+    const wet = relic?.wetImmune ? 0 : ws.wetness;
+    const prevSlick = world.slick;
+    world.slick = this.baseSlick * (relic?.wetImmune ? 1 : mods?.slick ?? 1) * (1 + wet * 0.35);
+    if (this.state === 'aim' && this.putting && Math.abs(world.slick - (this._lastPlanSlick ?? prevSlick)) > 0.03) {
+      this._lastPlanSlick = world.slick;
+      this.planDirty = true;
+    }
+    if (this.buffHoles !== this.dog.remainingHoles) {
+      this.buffHoles = this.dog.remainingHoles;
+      this.treatBuff = this.dog.getTreatBuff();
+    }
+    world.cup.baseRadius = this.baseCupRadius * this.treatBuff.luckyCupMul;
+    world.cup.r = this.baseCupRadius * (relic?.cupMul ?? 1) * this.treatBuff.luckyCupMul;
+    this.scenery?.setCupScale?.(world.cup.r / (this.baseCupRadius || CUP_R));
+    const wind = world.spec.wind;
+    const wx = wind.x * ws.windMul + ws.gustX, wz = wind.z * ws.windMul + ws.gustZ;
+    const angle = this.aimAngle || 0, dx = Math.cos(angle), dz = Math.sin(angle);
+    const along = wx * dx + wz * dz;
+    const side = (wz * dx - wx * dz) * (relic?.crosswindMul ?? 1);
+    const rainy = ws.kind === 'rain' || ws.kind === 'storm';
+    const forward = relic?.windBoost ? Math.abs(along) : relic?.wetImmune && rainy ? Math.max(0, along) : along;
+    const cardWind = (mods?.wind || 0) - (mods?.rain && relic?.wetImmune ? CARDS.rain.wind : 0);
+    const mul = relic?.windMul ?? 1;
+    this.env.windX = ((forward * dx - side * dz) + this.holeDirX * cardWind) * mul;
+    this.env.windZ = ((forward * dz + side * dx) + this.holeDirZ * cardWind) * mul;
+  }
+
   startHole() {
+    this.arrivalReaction = null;
     const round = this.round;
+    const run = round.run ||= createRunState(this.seed);
+    run.relicStats ??= createRunState(this.seed).relicStats;
+    run.relicStats.byRelic ??= {};
+    run.relicStats.bySynergy ??= {};
+    this.fairwayBonusCue = 0;
+    this._kuriHappyThisHole = false;
+    this._cocoaPaidThisHole = run.cocoaHole === round.index;
+    this.waterSkipUsed = run.waterAttemptHole === round.index;
+    this.relicMods = this.getRelicMods('tee');
+    this.dog.remainingHoles = run.buffHole === round.index ? 1 : 0;
     const number = round.holes[round.index];
     // The crown passes first, and the cards are played: they can shape the
     // hole (a wider cup, a breeze) for me alone
@@ -567,26 +794,39 @@ export class Game {
     let spec = designHole(round.seed, number);
     // A room event shapes the hole for everyone (the same one on every phone)
     this.roomEvent = this.net.active && this.net.players.length > 1 ? eventFor(round.seed, round.index, spec) : null;
+    if (!round.net) this.roomEvent = soloTwistFor(this.seed, round.index, spec);
+    this.hud.setTwist?.(this.roomEvent);
     spec = withEvent(spec, this.roomEvent);
     if (mods.cup !== 1) spec = { ...spec, cupR: (spec.cupR || CUP_R) * mods.cup };
     if (mods.gravity !== 1) spec = { ...spec, gravity: (spec.gravity || 9.81) * mods.gravity };
     if (mods.bouncy !== 1) spec = { ...spec, bouncy: mods.bouncy };
-    this.loadWorld(spec);
+    spec = { ...spec, gravity: (spec.gravity || 9.81) * this.relicMods.gravityMul };
+    this.loadWorld(spec, mods);
     this.mods = mods;
-    this.mulligans = mods.mulligan || 0;
+    this.cardMulligans = mods.mulligan || 0;
+    this.mulligans = this.cardMulligans + Math.max(0, this.relicMods.freeMulligans - run.mulligansUsed);
     this.lastFrom = null;
-    if (mods.slick !== 1) this.world.slick = mods.slick;
     this.gags(mods);
-    if (mods.wind) {
-      // Along the hole, tee to pin, on top of the day's wind (+ at my back)
-      const dx = spec.pin.x - spec.tee.x, dz = spec.pin.z - spec.tee.z, d = Math.hypot(dx, dz) || 1;
-      this.env = { windX: this.env.windX + (dx / d) * mods.wind, windZ: this.env.windZ + (dz / d) * mods.wind };
-    }
+    this.applyWeatherPhysics(this.weather.getState());
 
     this.strokes = 0;
+    this.strikeTip = '';
     this.putts = 0;
     this.bonuses = [];
-    this.holePoints = 0;
+    if (run.awardedHole !== round.index) {
+      run.awardedHole = round.index;
+      run.collarStarsAtHoleStart = run.relicStats.byRelic.luckyCollar || 0;
+      run.treats += this.relicMods.extraTreats;
+      run.startBonus = Math.round(this.relicMods.bonusPts * this.relicMods.bonusPtsMul);
+      round.points += run.startBonus;
+      this.creditStartBonus(run.startBonus);
+      run.relicStats.extraTreats += this.relicMods.extraTreats;
+      if (run.relics.includes('fairwayStreak')) this.fairwayBonusCue = Math.round(150 * run.streak * this.relicMods.bonusPtsMul);
+      this.saveRoundProgress();
+    }
+    this.holePoints = run.startBonus || 0;
+    if (this.holePoints) this.bonuses.push({ label: 'Relic bonus', points: this.holePoints });
+    this.hud.setRelics(run.relics, activeSynergies(run.relics));
     // With friends, everyone tees off from their own seat's spot on the tee
     const seat = this.net.active ? this.net.seatOf(this.net.myId) : 0;
     const teeAt = seat ? teeSlot(this.world, seat) : this.world.tee;
@@ -596,7 +836,7 @@ export class Game {
 
     this.hud.setPlayVisible(true);
     this.hud.setControlsVisible(false);
-    this.hud.setHole({ index: round.index + 1, total: round.holes.length, par: spec.par, yards: spec.length });
+    this.hud.setHole({ index: round.index + 1, total: round.holes.length, par: spec.par, yards: spec.length, lane: !!this.world.lane });
     this.hud.setPoints(round.points);
     this.updateScoreHud();
     // Where this hole sits on the ramp: what help is left, and what it asks
@@ -609,9 +849,9 @@ export class Game {
     this.hud.setChallenge(this.challenge.text, null);
     this.net.atHole(); // (before the card: it names the hole's contest)
     this.hud.showIntro(this.introCard());
-    this.precompile();
-    this.forage.atHole();
+    this.forage.atHole(Boolean(this.dog.getTreatBuff()?.forageBoost));
     this.dog.atHole();
+    this.precompile();
     this.landing = null;
     this.aimAngle = Math.atan2(this.world.cup.z - this.ball.z, this.world.cup.x - this.ball.x);
     this.hud.drawMinimap(this.world, this.ball, null);
@@ -619,12 +859,17 @@ export class Game {
     // Resuming mid-hole (the tab was closed on the 14th fairway): pick up
     // exactly where the ball was lying.
     const live = round.live;
-    if (live && live.index === round.index && live.strokes > 0) {
+    if (live && live.index === round.index && (live.strokes > 0 || this._cocoaPaidThisHole)) {
       this.strokes = live.strokes;
       this.putts = live.putts;
       this.bonuses = live.bonuses || [];
       this.holePoints = live.holePoints || 0;
       if (live.holeLog) this.holeLog = live.holeLog;
+      this.lastFrom = live.lastFrom || null;
+      if (typeof live.cardMulligans === 'number') {
+        this.cardMulligans = live.cardMulligans;
+        this.mulligans = this.cardMulligans + Math.max(0, this.relicMods.freeMulligans - run.mulligansUsed);
+      }
       placeBall(this.ball, this.world, live.x, live.z);
       this.hud.clearLayer();
       this.beginAim();
@@ -643,6 +888,7 @@ export class Game {
       name: arch.label, blurb: arch.blurb, par: spec.par, yards: spec.length,
       biome: BIOMES[spec.biome].name,
       pips: difficultyPips(spec.difficulty ?? 0, this.level),
+      target: round.islandTarget?.strokes[round.index],
       wind: spec.wind.speed,
       tip: caddieTip(round.index, this.level),
       challenge: this.challenge,
@@ -673,9 +919,9 @@ export class Game {
   cardData() {
     const round = this.round;
     return {
-      currentLabel: round.holes[round.index],
+      currentLabel: round.index + 1,
       holes: round.holes.map((n, i) => ({
-        label: n,
+        label: i + 1,
         par: ROUND_PLAN[n - 1].par,
         strokes: round.scores[i]?.strokes ?? null,
         current: i === round.index,
@@ -684,6 +930,13 @@ export class Game {
   }
 
   setState(state) {
+    if (state === 'aim') this.hud.clearCallouts();
+    if (state !== 'swing') {
+      this.puttStrike = null;
+      this.fullStrike = null;
+    }
+    const normalFov = this.rig.portrait ? 64 : 48;
+    if (state !== 'creator' && this.camera.fov !== normalFov) { this.camera.fov = normalFov;this.camera.updateProjectionMatrix(); }
     // (while lining up and swinging, the screen keeps out of the way of the shot: see styles)
     this.hud.root.classList.toggle('aiming', state === 'aim' || state === 'swing');
     // (the 'tap to speed it up' hint belongs to a flight only)
@@ -696,8 +949,17 @@ export class Game {
     // The title's framing slides the picture; nothing else does
     if (state !== 'title' && this.camera.view) { this.camera.clearViewOffset(); this.titleShift = 0; }
     this.state = state;
+    this.hud.setPuttContinue(this.shot?.closePutt && state === 'holed' ? 'Scorecard'
+      : this.shot?.closePutt && state === 'settle' && ['miss', 'rim'].includes(this.shot.reaction) ? 'Next shot' : '');
+    this.shotPlanOpen = false;
+    this.hud.setShotPlan(state === 'aim', false, this.putting);
     this.stateTime = 0;
-    this.music.setScene(state);
+    let scene = state;
+    if (atFire || state === 'cook') scene = 'campfire';
+    if (state === 'aim' && this.onTee) scene = 'tee';
+    if ((state === 'aim' || state === 'swing') && this.putting) scene = 'putting';
+    this.music.setScene(scene);
+    this.syncDogHud();
     // The flyover is the hole's title sequence: no play HUD over it
     this.hud.root.classList.toggle('cinematic', state === 'intro');
   }
@@ -713,8 +975,14 @@ export class Game {
     return this.club.id === 'driver' || this.club.id === 'wood3' ? 'wood' : 'iron';
   }
 
+  get golferWatchingDog() {
+    return this.state === 'aim' && this.camper.look.model === 'golfer' &&
+      this._dogFocusWeight > .01 && !this._dogFocusCancelled;
+  }
+
   /** Swing angle for the club model, read straight off the meter. */
   updateClub(dt) {
+    if (this.dogPose || this.golferWatchingDog) { this.clubRig.hide(); return; }
     const { ball } = this;
     // Drawn large enough to read from the tee camera
     const camDist = Math.hypot(this.camera.position.x - ball.x, this.camera.position.y - ball.y, this.camera.position.z - ball.z);
@@ -722,16 +990,34 @@ export class Game {
     // have to fit on a phone screen beside the ball)
     // One size for every golfer on the course (see CAMPER_CLUB_SIZE)
     const size = CAMPER_CLUB_SIZE;
+    const native = this.camper.look.model === 'golfer';
+    this.clubRig.setProportions(native);
+    this.clubRig.driver = this.follow ? this.follow.driver === true : !this.putting && this.club?.id === 'driver';
+    this.clubRig.strokePhase = 'address';this.clubRig.maxAngle = (this.club?.carry || 200) < 40 ? 1.3 : 2.7;
     void camDist;
+    if (this.state === 'creator' && this.creatorPose === 'address') {
+      this.clubRig.driver = false;
+      const camper = this.camper.group;
+      const yaw = camper.rotation.y;
+      const previewSize = native ? size : size * camper.scale.y / CAMPER_SCALE;
+      this.clubRig.pose(camper.position, Math.cos(yaw), -Math.sin(yaw), 0, 'iron', previewSize, 1);
+      if (!native) {
+        const grip = this.camper.grip;
+        this.clubRig.group.position.copy(camper.localToWorld(this._pivot.set(0, grip.y, grip.z)));
+      }
+      return;
+    }
     if (this.follow) {
       // Through the ball and up, then fade away
       const f = this.follow;
-      f.t += dt;
+      if (!(this.hitStop > 0) && !this.heldImpactFrame) f.t += dt;
       const k = Math.min(1, f.t / 0.26);
       const ease = 1 - (1 - k) * (1 - k);
       const theta = (f.putt ? 0.55 : 2.5) * ease;
       // Hold the finish a moment before the club goes
-      const fade = Math.max(0, 1 - Math.max(0, f.t - 1.1) / 0.35);
+      const hold = this.shot?.closePutt ? .34 : 1.1;
+      const fade = Math.max(0, 1 - Math.max(0, f.t - hold) / 0.35);
+      this.clubRig.strokePhase = 'follow';this.clubRig.strokeProgress = f.t / .7;
       this.clubRig.pose(f, f.dirX, f.dirZ, theta, f.kind, f.size, fade, this.camper.group.visible ? this.camper.shoulderWorld : null);
       if (fade <= 0) this.follow = null;
       return;
@@ -742,10 +1028,19 @@ export class Game {
     if (this.state === 'swing') {
       if (this.putting) {
         theta = -0.6 * (this.puttPower / 100);
+        this.clubRig.strokePhase = this.puttStrike ? 'putt-down' : 'putt-back';
+        if (this.puttStrike) { this.clubRig.strokeProgress = this.puttStrike.t / this.puttStrike.dur;this.clubRig.strokeCharge = this.puttStrike.charge; }
+      } else if (this.fullStrike) {
+        const strike = this.fullStrike;
+        this.clubRig.strokePhase = 'down';
+        const release = strike.t / .12;
+        this.clubRig.downProgress = strike.progress + (1 - strike.progress) * release;
+        theta = strike.theta * (1 - release) ** 2;
       } else {
         const sw = this.swing;
         const reach = this.club.carry < 40 ? 1.3 : 2.7;
         const top = (p) => -reach * (0.3 + 0.7 * p / 100);
+        this.clubRig.strokePhase = sw.phase === 'power' ? 'back' : 'down';
         if (sw.phase === 'power') {
           const p = sw.marker / 100;
           theta = -reach * (0.3 * Math.min(1, p * 4) + 0.7 * p);
@@ -754,6 +1049,7 @@ export class Game {
           // reaches the line (and swings past it if you are late)
           const span = Math.max(1, sw.power - SWING.LINE);
           const k = (sw.marker - SWING.LINE) / span;
+          this.clubRig.downProgress = 1 - Math.max(0, Math.min(1, k));
           theta = top(sw.power) * (k >= 0 ? k * k : k * 0.6);
         }
       }
@@ -773,6 +1069,10 @@ export class Game {
   earn(stat, by = 1) {
     const got = bump(this.camp, stat, by);
     store.set(CAMP_KEY, this.camp);
+    if (stat === 'pets') {
+      const bandana = DOG_BANDANAS.find(b => b.pets === this.camp.stats.pets);
+      if (bandana) this.hud.callout(`NEW BANDANA · ${bandana.name.toUpperCase()}`, 'gold small');
+    }
     for (const fit of got) {
       this.newOutfits.push(fit.name);
       this.hud.callout(`NEW OUTFIT · ${fit.name.toUpperCase()}`, 'gold small keep'); // (never cleared early)
@@ -781,17 +1081,25 @@ export class Game {
   }
 
   /** Where the camper stands to hold the club at the ball. */
-  addressSpot() {
-    const { ball, world } = this;
+  addressSpot(ball = this.ball) {
+    const { world } = this;
+    const grip = this.camper.grip;
     const dirX = Math.cos(this.aimAngle), dirZ = Math.sin(this.aimAngle);
+    if (this.camper.presentationScale) {
+      const scale = this.camper.presentationScale, offset = this.camper.ballOffset;
+      const nx = dirZ, nz = -dirX, yaw = Math.atan2(-nx, -nz);
+      const x = ball.x - (Math.cos(yaw) * offset.x + Math.sin(yaw) * offset.z) * scale;
+      const z = ball.z - (-Math.sin(yaw) * offset.x + Math.cos(yaw) * offset.z) * scale;
+      return { x, y: world.heightAt(ball.x, ball.z), z, scale, yaw, dirX, dirZ, nx, nz };
+    }
     const p = ClubRig.pivot(ball, dirX, dirZ, this.clubKind(), this.clubSize || 1.3, this._pivot);
     // The golfer's side of the ball, facing it
     const nx = dirZ, nz = -dirX;
-    let scale = (p.y - world.heightAt(p.x, p.z)) / GRIP.y, x = p.x, z = p.z, y = 0;
+    let scale = (p.y - world.heightAt(p.x, p.z)) / grip.y, x = p.x, z = p.z, y = 0;
     for (let i = 0; i < 2; i++) {
-      x = p.x + nx * GRIP.z * scale; z = p.z + nz * GRIP.z * scale;
+      x = p.x + nx * grip.z * scale; z = p.z + nz * grip.z * scale;
       y = world.heightAt(x, z);
-      scale = Math.max(1.2, Math.min(7, (p.y - y) / GRIP.y));
+      scale = Math.max(1.2, Math.min(7, (p.y - y) / grip.y));
     }
     return { x, y, z, scale, yaw: Math.atan2(-nx, -nz), dirX, dirZ, nx, nz };
   }
@@ -803,17 +1111,20 @@ export class Game {
     const v = this._pivot.set(lx, 0, lz).applyMatrix4(parent.matrixWorld);
     g.position.set(v.x, this.world.heightAt(v.x, v.z) + lift, v.z);
     g.rotation.y = yaw + parent.rotation.y;
-    g.scale.setScalar(scale);
+    g.scale.setScalar(this.camper.presentationScale || scale);
   }
 
   updateCamper(dt) {
     const c = this.camper, g = c.group, { world, ball } = this;
     const s = this.state;
     let pose = 'idle', twist = 0, show = true;
+    let attention = 0;
     if (s === 'creator') {
-      pose = 'idle';
+      pose = this.creatorPose || 'idle';
+      const delta = this.creatorTargetYaw - g.rotation.y;
+      g.rotation.y += Math.atan2(Math.sin(delta), Math.cos(delta)) * (1 - Math.exp(-10 * dt));
     } else if (s === 'cook' || s === 'summary' || s === 'nabe') {
-      pose = this.campPose || 'warm';
+      pose = this.preDogCampPose && s === 'summary' ? 'idle' : this.campPose || 'warm';
     } else if (s === 'skip') {
       // On the bank, facing the water; the arm goes up for a throw
       const sh = this.skip.shore;
@@ -829,14 +1140,16 @@ export class Game {
         g.rotation.y = Math.atan2(sh.dx, sh.dz);
         pose = this.skip.throwT > 0 ? 'wave' : 'idle';
       }
-      g.scale.setScalar(CAMPER_SCALE);
+      g.scale.setScalar(c.presentationScale || CAMPER_SCALE);
     } else if (s === 'title' && this.titleSpot) {
       // On the title screen: on the green, waving now and then at the camera
       const t = this.titleSpot;
       g.position.set(t.x, t.y, t.z);
-      g.scale.setScalar(CAMPER_SCALE);
-      g.rotation.y = Math.atan2(this.camera.position.x - t.x, this.camera.position.z - t.z);
-      pose = (this.time % 7) < 2.2 ? 'wave' : 'idle';
+      g.scale.setScalar(c.presentationScale || CAMPER_SCALE);
+      g.rotation.y = Math.PI / 2 - t.angle - .90;
+      const beat = this.stateTime % 9.7;
+      attention = glanceWeight(beat, .22, 2.65, 3.48);
+      pose = beat >= .75 && beat < 2.75 ? 'wave' : 'idle';
     } else if (!this.round || s === 'title' || s === 'intro' || s === 'fishing') {
       show = false;
     } else if (s === 'aim' || s === 'swing') {
@@ -850,11 +1163,22 @@ export class Game {
         }
         w.t += dt;
         const k = Math.min(1, w.t / w.dur);
-        const x = w.x + (spot.x - w.x) * k, z = w.z + (spot.z - w.z) * k;
-        g.position.set(x, world.heightAt(x, z), z);
-        g.rotation.y = Math.atan2(spot.x - w.x, spot.z - w.z);
+        // Shorten the last step while turning into address.
+        const travel = k + k * k * (1 - k);
+        const x = w.x + (spot.x - w.x) * travel, z = w.z + (spot.z - w.z) * travel;
+        const settle = THREE.MathUtils.smoothstep(k, .75, 1);
+        const terrainY = world.heightAt(x, z);
+        const stanceOffset = spot.y - world.heightAt(spot.x, spot.z);
+        g.position.set(x, terrainY + settle * stanceOffset, z);
+        const heading = Math.atan2(spot.x - w.x, spot.z - w.z);
+        const turn = Math.max(0, (k - .65) / .35);
+        g.rotation.y = heading + Math.atan2(Math.sin(spot.yaw-heading), Math.cos(spot.yaw-heading)) * turn * turn * (3-2*turn);
         g.scale.setScalar(spot.scale);
         pose = 'walk';
+        if (this.onTee && !this.photo) {
+          attention = .42 * glanceWeight(k, .24, .67, .95);
+        }
+        if (w.reaction === 'splash') attention = .70 * glanceWeight(k, .08, .58, .93);
       } else {
         this.walkIn = null;
         g.position.set(spot.x, spot.y, spot.z);
@@ -863,10 +1187,34 @@ export class Game {
         pose = 'address';
         twist = Math.max(-1, Math.min(1, (this.clubTheta || 0) / 2.2));
       }
+    } else if (this.shot?.closePutt && ['flight', 'settle', 'holed'].includes(s)) {
+      if (this.follow && !this.shot.reaction) { pose = 'address'; twist = 1; }
+      else if (this.shot.reaction === 'made') pose = this.stateTime < .16 ? 'puttRead' : this.stateTime < 1.25 ? 'puttFist' : 'idle';
+      else if (this.shot.reaction === 'rim') pose = this.time - this.shot.rimTime < .36 ? 'puttRead' : 'oops';
+      else pose = this.shot.reaction === 'miss' ? 'oops' : 'puttRead';
     } else if (s === 'flight' || s === 'settle') {
       // Hold the finish, then watch it go
       if (this.follow) { pose = 'address'; twist = 1; }
+      else if (this.shot?.reaction === 'splash') {
+        pose = 'oops';
+        attention = .55 * glanceWeight(this.stateTime, .10, .60, 1.10);
+      } else if (this.shot?.reaction === 'carry') pose = 'idle';
+      else if (c.look.model === 'golfer') pose = 'watch';
     } else if (s === 'holed' || s === 'result') {
+      if (s === 'result' && window.innerWidth >= 960 && !this.cheerSpot?.result) {
+        // Stand still on the left through the result camera's nine-second orbit.
+        const angle = this.celebrateAngle + .36;
+        const right = this._pivot.set(Math.sin(angle), 0, -Math.cos(angle));
+        for (const side of [3.8, 3.1, 2.2]) {
+          const x = world.cup.x - right.x * side - right.z * 1.5;
+          const z = world.cup.z - right.z * side + right.x * 1.5;
+          if (['water', 'lava'].includes(world.surfaceAt(x, z))) continue;
+          this.cheerSpot = { x, z, result: true };
+          g.scale.setScalar(c.presentationScale || CAMPER_SCALE);
+          g.position.set(x, world.heightAt(x, z), z);
+          break;
+        }
+      }
       if (!this.cheerSpot) {
         // Beyond the cup from where the camera starts, a step to the side: the
         // flag, the cup and the camper share the frame and she never blocks them
@@ -874,21 +1222,64 @@ export class Game {
         const x = world.cup.x + Math.cos(a) * 2.2, z = world.cup.z + Math.sin(a) * 2.2;
         this.cheerSpot = { x, z };
         g.position.set(x, world.heightAt(x, z), z);
-        g.scale.setScalar(CAMPER_SCALE);
+        g.scale.setScalar(c.presentationScale || CAMPER_SCALE);
       }
-      g.rotation.y = Math.atan2(this.camera.position.x - g.position.x, this.camera.position.z - g.position.z);
-      pose = this.strokes <= world.spec.par ? 'cheer' : 'wave';
+      const cameraYaw = Math.atan2(this.camera.position.x - g.position.x, this.camera.position.z - g.position.z);
+      this.cheerSpot.yaw ??= cameraYaw + .42;
+      g.rotation.y = this.cheerSpot.yaw;
+      attention = glanceWeight(this.stateTime % 8.4, .12, 1.7, 2.5);
+      pose = this.strokes <= world.spec.par ? 'cheer' : (c.look.model === 'golfer' ? 'oops' : 'wave');
+    }
+    if (this.golferWatchingDog && !this.dogPose) {
+      attention = 0;
+      const toward = Math.atan2(this.dog.pos.x - g.position.x, this.dog.pos.z - g.position.z);
+      const delta = toward - g.rotation.y;
+      g.rotation.y += Math.atan2(Math.sin(delta), Math.cos(delta)) * this._dogFocusWeight;
+      if (c.mood?.name !== 'cheeky' || c.mood.t < .1) c.feel('cheeky', .25);
+      pose = 'idle';
+    }
+    if (this.dogPose) {
+      attention = 0;
+      if (['aim', 'settle', 'summary', 'title'].includes(s)) {
+        pose = this.dogPose.pose;
+        g.rotation.y = this.dogPose.yaw;
+      }
+      this.dogPose.t -= dt;
+      if (this.dogPose.t <= 0) {
+        this.dogPose = null;
+        this.restoreCampAfterDog();
+        if (s === 'summary') pose = this.campPose;
+      }
     }
     g.visible = show;
     const swinging = pose === 'address' && this.clubRig.group.visible;
-    if (show) c.update(dt, pose, { twist, arms: swinging ? this.clubRig : null });
+    let gazeYaw = 0, gazePitch = 0;
+    if (attention > 0) {
+      const dx = this.camera.position.x - g.position.x, dz = this.camera.position.z - g.position.z;
+      const delta = Math.atan2(dx, dz) - g.rotation.y;
+      gazeYaw = attention * THREE.MathUtils.clamp(Math.atan2(Math.sin(delta), Math.cos(delta)), -1.06, 1.06);
+      const eyeY = g.position.y + .9 * g.scale.y;
+      const pitch = THREE.MathUtils.clamp(Math.atan2(eyeY - this.camera.position.y, Math.hypot(dx, dz)), -.22, .25);
+      gazePitch = attention * pitch;
+    }
+    if (this.shot?.closePutt && ['puttRead', 'puttFist', 'oops'].includes(pose)) {
+      const dx = ball.x - g.position.x, dz = ball.z - g.position.z;
+      const delta = Math.atan2(dx, dz) - g.rotation.y;
+      gazeYaw = THREE.MathUtils.clamp(Math.atan2(Math.sin(delta), Math.cos(delta)), -.75, .75);
+      gazePitch = .16;
+    }
+    if (show) c.update(dt, pose, { twist, arms: swinging ? this.clubRig : null, gazeYaw, gazePitch, engagement: attention });
     // The chase camera passes close by: get out of its way rather than fill
     // the lens with a hat
-    if (show && s === 'flight') {
+    if (show && s === 'flight' && !this.shot?.closePutt && !(c.presentationScale && ball.time < (this.shot?.putt ? .3 : .5))) {
       const head = this._pivot.set(g.position.x, g.position.y + g.scale.y * 0.9, g.position.z);
       // (the putting camera walks in right past her: a wider margin there)
       const margin = (this.shot?.putt ? 3.6 : 2.6) * (g.scale.y / 1.9);
-      if (this.camera.position.distanceTo(head) < margin) { g.visible = false; this.clubRig.hide(); this.follow = null; }
+      if (this.camera.position.distanceTo(head) < margin) {
+        g.visible = false;
+        this.clubRig.hide();
+        if (!this.driverRecording) this.follow = null;
+      }
     }
   }
 
@@ -899,6 +1290,13 @@ export class Game {
    */
   frameCreator(dt) {
     const v = this.creatorView;
+    const native = this.camper.look.model === 'golfer';
+    const viewportKey = `${window.innerWidth}:${window.innerHeight}:${this.camper.look.model}`;
+    if (this.creatorViewport !== viewportKey) {
+      this.creatorViewport = viewportKey;this.creatorR = null;this.creatorLookY = null;this.creatorShift = 0;this.creatorTop = null;this.creatorMeasure = 0;
+    }
+    const fov = native ? 35 : (this.rig.portrait ? 64 : 48);
+    if (this.camera.fov !== fov) { this.camera.fov = fov;this.camera.updateProjectionMatrix(); }
     this.creatorMeasure = (this.creatorMeasure || 0) - dt;
     if (this.creatorMeasure <= 0 || this.creatorTop == null) {
       this.creatorMeasure = 0.4;
@@ -916,19 +1314,24 @@ export class Game {
     // ...and across: the middle of the space left of the panel
     const wantX = this.creatorSide ? (-1 + (2 * this.creatorLeft / window.innerWidth - 1)) / 2 : 0;
     const s = this.camper.group.scale.x;
-    const feet = v.y, head = v.y + 1.08 * s;
+    const closeUp = native && this.creatorCloseUp;
+    const feet = v.y + (closeUp ? .58 * s : 0), head = v.y + (closeUp ? 1.03 : 1.08) * s;
     let r = this.creatorR || 2.6, lookY = this.creatorLookY ?? v.y + 0.45, side = this.creatorShift || 0;
     const tanHalf = Math.tan((this.camera.fov * Math.PI) / 360);
     // (sideways: the camera's right, as it looks in at the camper)
     const rx = Math.sin(v.angle), rz = -Math.cos(v.angle);
     // (beside a landscape panel the camper is off to one side of the picture:
     // a level camera there, or looking down at them they lean like a tower)
-    const place = () => this.rig.orbit(v.x + rx * side, lookY - 0.3, v.z + rz * side, r, this.creatorSide ? 0.3 : (lookY - v.y) + 0.35, v.angle);
+    const place = () => {
+      if (!native) { this.rig.orbit(v.x + rx * side, lookY - .3, v.z + rz * side, r, .35, v.angle);return; }
+      this.rig.wantLook.set(v.x + rx * side, lookY, v.z + rz * side);
+      this.rig.wantPos.set(v.x + rx * side + Math.cos(v.angle) * r, v.y + s * .88, v.z + rz * side + Math.sin(v.angle) * r);
+    };
     for (let i = 0; i < 6; i++) {
       place();
       const a = this.rig.ndc(v.x, feet, v.z), ay = a.y, ax = a.x, b = this.rig.ndc(v.x, head, v.z).y;
       const span = b - ay, want = (hi - lo) * (this.creatorSide ? 0.72 : 0.92);
-      if (span > 0.01) r = Math.max(1.6, Math.min(14, r * span / want));
+      if (span > 0.01) r = Math.max(closeUp ? .9 : 1.6, Math.min(14, r * span / want));
       const mid = (ay + b) / 2, wantMid = (hi + lo) / 2;
       lookY += (mid - wantMid) * tanHalf * r;
       side += (ax - wantX) * tanHalf * this.camera.aspect * r;
@@ -939,47 +1342,104 @@ export class Game {
 
   /** The camper creator: build your golfer, try on what you have earned. */
   openCreator() {
+    this.weather.setWeather('clear', { immediate: true, lock: true });
     const { world } = this;
-    const spot = Grill.place(world, this.scenery.placed);
+    const spot = Grill.place(world, this.scenery.placed) ?? world.tee;
     const y = world.heightAt(spot.x, spot.z);
-    this.creatorView = { x: spot.x, y, z: spot.z, angle: Math.atan2(world.cup.z - spot.z, world.cup.x - spot.x) };
-    this.creatorR = null; this.creatorLookY = null; this.creatorTop = null; this.creatorShift = 0;
+    const initial = Math.atan2(world.cup.z - spot.z, world.cup.x - spot.x);
+    const obstacles = [...world.trees, ...this.scenery.placed];
+    let angle = initial, best = Infinity;
+    for (let i = 0; i < 24; i++) {
+      const candidate = initial + i * Math.PI / 12;
+      let obstruction = 0;
+      for (const p of obstacles) {
+        const dx = p.x - spot.x, dz = p.z - spot.z;
+        const depth = -dx * Math.cos(candidate) - dz * Math.sin(candidate);
+        const side = Math.abs(dx * Math.sin(candidate) - dz * Math.cos(candidate));
+        if (depth < -9 || depth > 95) continue;
+        const radius = p.cr ?? (p.type === 'feature' ? p.r * 2 : p.r) ?? 1;
+        const cone = radius + 1.5 + Math.max(0, depth) * .22;
+        if (side < cone) obstruction += (1 - side / cone) * radius / Math.max(1, depth + 5);
+      }
+      if (obstruction < best) { best = obstruction; angle = candidate; }
+    }
+    this.creatorView = { x: spot.x, y, z: spot.z, angle };
+    this.creatorCloseUp = false;
+    this.dog.endInteraction();
+    this.creatorPose = 'idle'; this.creatorR = null; this.creatorLookY = null; this.creatorTop = null; this.creatorShift = 0;
     this.hud.clearLayer();
     this.setState('creator');
     const g = this.camper.group;
     g.position.set(spot.x, y, spot.z);
-    g.scale.setScalar(1.75);
+    g.scale.setScalar(this.camper.presentationScale || 1.75);
     g.rotation.y = Math.atan2(Math.cos(this.creatorView.angle), Math.sin(this.creatorView.angle));
+    this.creatorFrontYaw = g.rotation.y;
+    this.creatorTargetYaw = g.rotation.y;
     this.camper.setLook(this.camp.look);
-    this.camperUi.open(this.camp, (look) => this.camper.setLook(look), (look) => {
+    this.camperUi.open(this.camp, async (look) => {
+      this.camper.setLook(look);
+      this.dog.setBandana(DOG_BANDANAS[look.dogBandana || 0].color);
+      await this.camper.ready;
+      if (this.camper.assetError) throw new Error(this.camper.assetError);
+    }, (look) => {
       this.camp.look = look;
       this.camp.made = true;
       store.set(CAMP_KEY, this.camp);
       this.camper.setLook(look);
+      this.dog.setBandana(DOG_BANDANAS[look.dogBandana || 0].color);
       this.showTitle();
+    }, action => {
+      if (action === 'turn') this.creatorTargetYaw += Math.PI / 4;
+      else {
+        this.creatorCloseUp = action === 'portrait';
+        this.creatorPose = action === 'portrait' || action === 'outfit' ? 'idle' : action;
+        this.creatorTargetYaw = this.creatorFrontYaw + (action === 'address' ? 0.52 : 0);
+        this.creatorMeasure = 0;
+      }
     });
+    this.frameCreator(0);
+    this.rig.cut();
+    this.rig.update(0);
   }
 
   /** The end of the round: pitch camp by the last green and sit by the fire. */
-  pitchCamp() {
+  pitchCamp(fallbackSpot = null) {
     const { world } = this;
-    const spot = Grill.place(world, this.scenery.placed);
+    this.weather?.calmForCamp?.();
+    const spot = Grill.place(world, this.scenery.placed) ?? fallbackSpot;
+    if (!spot) {
+      this.campView = null;
+      this.campsite.visible = false;
+      this.grill.stop();
+      return;
+    }
+    this.scenery?.clearCampArea?.(spot.x, spot.z, 5.5);
     const y = world.heightAt(spot.x, spot.z);
     const view = Math.atan2(world.cup.z - spot.z, world.cup.x - spot.x);
     const facing = Math.atan2(-Math.cos(view), -Math.sin(view));
     this.campView = { x: spot.x, y, z: spot.z, angle: view };
     this.grill.start({ x: spot.x, y, z: spot.z, facing, fish: false });
     this.campsite.position.set(spot.x, y, spot.z);
-    this.campsite.rotation.y = facing + Math.PI; // its front faces the camera
+    this.campsite.rotation.y = campsiteYaw(world.cup, spot.x, spot.z); // its front faces the camera
     this.campsite.visible = true;
     this.setCampPose('sit');
+    this.dog?.settleAtCamp();
     this.net.campfire(this.campsite);
   }
 
   /** The pose bar by the fire, with the camera. back() returns to the summary card. */
   campPoses(back) {
     this.hud.clearLayer();
-    this.camperUi.showPoses((pose) => this.setCampPose(pose), () => { this.setCampPose('sit'); back(); }, () => this.takePhoto(() => this.campPoses(back)));
+    const select = pose => {
+      if (this.preDogCampPose) {
+        this.dog.endInteraction();
+        this.dogPose = this.preDogCampPose = null;
+      }
+      this.setCampPose(pose);
+    };
+    const selected = this.campPose === 'perch' ? 'sit' : this.campPose === 'perchWarm' ? 'warm' : this.campPose;
+    this.camperUi.showPoses(select, () => { select('sit'); back(); },
+      () => this.takePhoto(() => this.campPoses(back)), selected);
   }
 
   /**
@@ -1061,16 +1521,159 @@ export class Game {
     this.net.setPose(pose); // friends see it (they have no log: they sit on the ground)
     const at = this.campsite.userData[seated ? 'seat' : 'stand'];
     const scale = 1.75;
-    this.placeCamper(this.campsite, at.x, at.z, at.yaw, scale, seated ? at.y - 0.45 * scale : 0);
+    const golfer = seated && this.camper.imported?.type === 'golfer';
+    const forward = golfer ? .20 : 0; // rear hem is 20 cm behind the root
+    this.placeCamper(this.campsite, at.x + Math.sin(at.yaw) * forward, at.z + Math.cos(at.yaw) * forward,
+      at.yaw, scale);
+    if (seated) {
+      const avatar = this.camper.group, feet = avatar.position;
+      const soleOffset = golfer ? .30 : 0;
+      const turf = this.world.heightAt(feet.x + Math.sin(avatar.rotation.y) * soleOffset,
+        feet.z + Math.cos(avatar.rotation.y) * soleOffset);
+      const log = this.campsite.getObjectByName('seatLog');
+      log.position.y = turf - this.campsite.position.y + at.y / 2;
+      avatar.position.y = golfer ? turf : turf + at.y - .45 * scale;
+    }
+  }
+
+  dogBondUp(bond) {
+    this.audio.playDogBondUp();
+    this.hud.callout(`KURI · ${bond.label.toUpperCase()}!`, 'gold');
+  }
+
+  standForDog() {
+    if (this.state !== 'summary' || !this.campsite) return;
+    this.preDogCampPose ??= this.campPose;
+    const at = this.campsite.userData.stand;
+    this.placeCamper(this.campsite, at.x, at.z, at.yaw, 1.75);
+  }
+
+  restoreCampAfterDog() {
+    if (this.preDogCampPose && this.state === 'summary') {
+      const pose = this.preDogCampPose;
+      this.setCampPose(pose === 'perch' ? 'sit' : pose === 'perchWarm' ? 'warm' : pose);
+    }
+    this.preDogCampPose = null;
+  }
+
+  warmKuri() {
+    if (!this.round?.run || !['aim', 'swing', 'flight', 'settle'].includes(this.state)) return;
+    this._kuriHappyThisHole = true;
+    this.payCocoa();
+  }
+
+  payCocoa() {
+    const { run, index } = this.round;
+    if (this._cocoaPaidThisHole || !run.relics.includes('campfireCocoa')) return;
+    if (!(this._kuriHappyThisHole || this.dog?.getTreatBuff?.()?.active || this.dog?.isHappy?.() ||
+        this.dog?.mood === 'happy' || this.dog?.bondLevel >= 2)) return;
+    this._cocoaPaidThisHole = true;
+    run.cocoaHole = index;
+    this.awardOwnedRelic('campfireCocoa', 150);
+    if (this.round.live?.index === index) this.round.live.holePoints = this.holePoints;
+    this.saveRoundProgress();
+  }
+
+  petDog() {
+    if (this.paused || !this.dog.canInteract()) return;
+    this.standForDog();
+    if (!this.dog.pet({
+      onPetStart: () => { this.warmKuri(); this.dogPose = { pose: 'pet', t: 1.8, yaw: this.camper.group.rotation.y }; },
+      onHeart: p => this.effects.hearts(p.x, p.y, p.z, 6),
+      onBark: () => this.audio.playDogPet(),
+      onBondUp: bond => this.dogBondUp(bond),
+    })) return;
+    this._dogFocusCancelled = false;
+    this.syncDogHud();
+  }
+
+  giveDogTreat() {
+    const run = this.round?.run;
+    if (this.paused || (run && run.treats <= 0)) return;
+    const g = this.camper.group;
+    this.standForDog();
+    const dir = new THREE.Vector3(Math.sin(g.rotation.y), 0, Math.cos(g.rotation.y));
+    const palm = this.camper.imported?.petPalm;
+    const origin = palm?.getWorldPosition(new THREE.Vector3()) ?? g.localToWorld(new THREE.Vector3(0.25, this.camper.look.model === 'golfer' ? 0.58 : 0.45, 0.32));
+    let announced = false, bondLabel;
+    const destination = this.state === 'summary' && this.campsite
+      ? { target: this.campsite.localToWorld(new THREE.Vector3(.25, 0, 1.25)) } : dir;
+    if (!this.dog.giveTreat(origin, destination, {
+      palm,
+      onThrow: () => this.audio.playDogTreatToss(),
+      onBark: () => this.audio.playDogPet(),
+      onTreatCrumbs: p => {
+        this.audio.playDogCrunch();
+        this.effects.treatCrumbs(p.x, p.y, p.z, 12);
+      },
+      onBondUp: bond => { bondLabel = bond.label; this.audio.playDogBondUp(); },
+      onTreatReward: () => {
+        announced = true;
+        this.warmKuri();
+        this.music.playStinger('treat');
+        if (['aim', 'settle', 'title', 'summary'].includes(this.state)) {
+          this.hud.callout(bondLabel ? `KURI · ${bondLabel.toUpperCase()}! (+25% ★)` : 'HAPPY KURI! +25% ★', 'gold');
+        }
+      },
+      onCancel: () => {
+        if (run && !announced) {
+          run.treats++;
+          this.saveRoundProgress();
+          this.syncDogHud();
+        }
+      },
+    })) {
+      if (!this.dogPose) this.restoreCampAfterDog();
+      return;
+    }
+    this._dogFocusCancelled = false;
+    this.dogPose = { pose: 'treat', t: 1.2, yaw: g.rotation.y };
+    if (run) {
+      run.treats--;
+      this.saveRoundProgress();
+    }
+    this.syncDogHud();
+  }
+
+  dogDockVisible() {
+    const dog = this.dog;
+    return dog.group.visible && ['aim', 'settle', 'summary', 'title'].includes(this.state) &&
+      (this.state !== 'summary' || !this.hud.layer.firstElementChild) &&
+      (this.state !== 'title' || dog.screenPos() !== null);
+  }
+
+  syncDogHud() {
+    const dog = this.dog, run = this.round?.run;
+    const visible = this.dogDockVisible();
+    this.dogHudVisible = visible;
+    this.dogHudInteractive = dog.canInteract();
+    const dock = this.hud.dogDock;
+    const panel = this.state === 'title' ? this.hud.layer.querySelector('.clubhouse-tools') : null;
+    if (panel && dock.parentNode !== panel) panel.append(dock);
+    else if (!panel && dock.parentNode !== this.hud.root) this.hud.root.insertBefore(dock, this.hud.layer);
+    dock.style.position = panel ? 'static' : '';
+    if (visible) dock.classList.remove('hidden');
+    const { bondLevel, label, bondXp } = dog.getBondState();
+    const levels = [0, 20, 60, 120, 200];
+    const next = levels[bondLevel], previous = levels[bondLevel - 1];
+    this.hud.setDogHud({ visible, treats: run?.treats ?? 3, bondLevel, bondTitle: label,
+      bondProgress: next ? (bondXp - previous) / (next - previous) : 1,
+      treatBuff: dog.remainingHoles > 0, busy: this.paused || !dog.canInteract() });
+  }
+
+  saveRoundProgress() {
+    if (this.round && !this.round.net && this.round.index < this.round.holes.length) store.set(SAVE_KEY, this.round);
   }
 
   beginAim() {
+    this.effects.clearTrail();
     const { ball, world } = this;
     placeBall(ball, world, ball.x, ball.z);
     this.sink = 0;
     this.timeScale = 1;
     this.fastForward = false;
     this.onTee = this.strokes === 0;
+    this.relicMods = this.getRelicMods(this.onTee ? 'tee' : 'approach');
     this.lie = this.perkLie(lieFor(ball.surface));
 
     const toPin = Math.hypot(world.cup.x - ball.x, world.cup.z - ball.z);
@@ -1080,15 +1683,15 @@ export class Game {
     this.aimAngle = Math.atan2(this.target.z - ball.z, this.target.x - ball.x);
     this.wantDist = null;
     this.puttPct = null;
-    this.previewUntil = 0;
     this.setClub(autoSelectClub(this.targetDist, this.lie, this.onTee));
     this.toPin = toPin;
 
     this.round.live = {
       index: this.round.index, x: ball.x, z: ball.z,
       strokes: this.strokes, putts: this.putts, bonuses: this.bonuses, holePoints: this.holePoints,
-      holeLog: this.holeLog,
+      holeLog: this.holeLog, lastFrom: this.lastFrom, cardMulligans: this.cardMulligans,
     };
+    this.payCocoa();
     store.set(SAVE_KEY, this.round);
 
     this.blocked = false;
@@ -1102,17 +1705,31 @@ export class Game {
     this.updateScoreHud();
     this.rig.cut();
     this.ballScale = 1.4;
-    this.walkIn = { t: 0, dur: 1.0 };
+    this.walkIn = { t: 0, dur: 1.0, reaction: this.arrivalReaction };
+    if (this.arrivalReaction) this.camper.feel(this.arrivalReaction === 'splash' ? 'oops' : 'cheeky', .9);
+    this.arrivalReaction = null;
     this.cheerSpot = null;
     this.net.atAim();
     this.hud.setMulligan(this.mulligans > 0 && !!this.lastFrom, () => this.takeMulligan());
     this.forage.atAim();
+    if (this.fairwayBonusCue) {
+      this.hud.callout(`FAIRWAY STREAK · +${this.fairwayBonusCue}`, 'small');
+      this.fairwayBonusCue = 0;
+    }
     this.showHint();
   }
 
   setClub(club) {
     this.club = club;
+    if (this.state === 'aim') this.hud.setShotPlan(true, !!this.shotPlanOpen, this.putting);
+    this.relicMods = this.getRelicMods(this.putting ? 'putt' : this.onTee ? 'tee' : club.id);
+    this.lie = this.perkLie(lieFor(this.ball.surface));
+    this.applyWeatherPhysics(this.weather.getState());
+    if (this.state === 'aim') this.music.setScene(this.putting ? 'putting' : this.onTee ? 'tee' : 'aim');
     this.planDirty = true;
+    this.calStale = false;
+    this.puttCal = null;
+    this.puttCalStale = false;
     this.puttMax = null;
     if (!this.putting && this.wantDist != null) {
       const reach = distanceAt(club, 100, this.lie.speedFactor);
@@ -1138,6 +1755,7 @@ export class Game {
 
   cycleClub(dir) {
     if (this.state !== 'aim' || this.paused) return;
+    this.cancelDogFocus();
     const list = this.availableClubs();
     const i = list.indexOf(this.club);
     const next = list[Math.max(0, Math.min(list.length - 1, i + dir))];
@@ -1155,43 +1773,68 @@ export class Game {
    * follows the club, and the preview line shows exactly what you asked for.
    * On the green the same drag sets the pace of the putt.
    */
-  adjustLength(dyPx) {
-    if (this.state !== 'aim' || this.paused || !dyPx) return;
+  adjustLength(dyPx, fineStep = 0) {
+    if (this.state !== 'aim' || this.paused || (!dyPx && !fineStep)) return;
+    this.cancelDogFocus();
     const scale = 640 / Math.max(320, Math.min(window.innerHeight, 1000));
     if (this.putting) {
       const pct = this.puttPct ?? this.idealPct ?? 50;
-      this.puttPct = Math.max(12, Math.min(96, pct - dyPx * 0.22 * scale));
+      this.puttPct = Math.max(12, Math.min(96, pct + (fineStep || -dyPx * 0.22 * scale)));
     } else {
       const reach = distanceAt(this.club, 100, this.lie.speedFactor);
       const cur = this.wantDist ?? Math.min(reach, this.targetDist);
       const longest = this.availableClubs().filter((c) => c !== PUTTER).reduce((m, c) => Math.max(m, distanceAt(c, 100, this.lie.speedFactor)), 0);
-      const want = Math.max(6, Math.min(longest || reach, cur - dyPx * 0.3 * scale));
+      const want = Math.max(6, Math.min(longest || reach, cur + (fineStep || -dyPx * 0.3 * scale)));
       // Out of this club's range, or well inside it: move to the club that fits
       if (want > reach + 0.5 || want < reach * 0.5) {
         const pick = autoSelectClub(want, this.lie, this.onTee);
-        if (pick && pick !== PUTTER && pick !== this.club && this.availableClubs().includes(pick)) { this.club = pick; this.puttMax = null; this.audio.tap(); }
+        if (pick && pick !== PUTTER && pick !== this.club && this.availableClubs().includes(pick)) { this.setClub(pick); this.audio.tap(); }
       }
       const now = distanceAt(this.club, 100, this.lie.speedFactor);
       this.wantDist = Math.max(now * 0.15, Math.min(now, want));
     }
-    this.previewUntil = performance.now() + 1100;
     this.planDirty = true;
     this.hud.demo(null);
     this.hud.hint('');
   }
 
+  toggleSteadyMeter() {
+    this.steady = !this.steady;
+    store.set(STEADY_KEY, this.steady);
+    this.hud.setSteadyMeter(this.steady);
+    return this.steady;
+  }
+
+  toggleShotPlan() {
+    if (this.state !== 'aim' || this.paused) return;
+    this.cancelDogFocus();
+    this.shotPlanOpen = !this.shotPlanOpen;
+    this.hud.setShotPlan(true, this.shotPlanOpen, this.putting);
+    this.refreshClubHud();
+  }
+
   refreshClubHud() {
     const lie = this.lie;
-    const penalty = Math.round((1 - lie.speedFactor) * 100);
+    if (this.shotPlanOpen) {
+      this.hud.planValue.textContent = this.putting
+        ? `Set pace · ${Math.round(this.puttPct ?? this.idealPct ?? 50)}%`
+        : `Set distance · ${Math.round(this.wantDist ?? Math.min(distanceAt(this.club, 100, lie.speedFactor), this.targetDist))} yd`;
+    }
+    const penalty = Math.max(0, Math.round((1 - lie.speedFactor) * 100));
     const lieText = this.onTee && !this.world.spec.green.channel ? 'TEE' : penalty ? `${lie.name.toUpperCase()} −${penalty}%` : lie.name.toUpperCase();
     if (this.putting) {
-      this.hud.setClub({ name: 'Putter', yards: `${feet(this.targetDist)} ft to hole`, lie: lieText, canChange: this.availableClubs().length > 1 });
+      const toBend = this.world.lane && this.target && !this.target.isPin;
+      const yards = `${feet(this.targetDist)} ft to ${toBend ? 'next bend' : 'hole'}`;
+      this.hud.setClub({ name: 'Putter', yards, lie: this.world.lane ? '' : lieText, canChange: this.availableClubs().length > 1 });
       this.hud.setLandTag('', 0, 0, false);
       this.hud.setAction('hold');
     } else {
-      const max = Math.round(distanceAt(this.club, 100, lie.speedFactor));
-      const want = Math.round(Math.min(max, this.wantDist ?? this.targetDist));
-      this.hud.setClub({ name: this.club.name, yards: want < max - 1 ? `${want}y · max ${max}` : `${max}y max`, lie: lieText, lieBad: penalty > 0, canChange: true });
+      const power = this.idealPower ?? 100;
+      const at = this.locked?.pad || this.rest || this.landing;
+      const predicted = at && Math.round(Math.hypot(at.x - this.ball.x, at.z - this.ball.z));
+      const current = predicted ?? Math.round(distanceAt(this.club, power, lie.speedFactor));
+      const yards = this.locked?.pad ? `Bounce pad ${current} yd` : `Est. finish ${current} yd`;
+      this.hud.setClub({ name: this.club.name, yards, lie: lieText, lieBad: penalty > 0, canChange: true });
       this.hud.setAction('swing', this.fullPower);
     }
   }
@@ -1217,10 +1860,22 @@ export class Game {
     } else this.locked = lock;
     this.gimmicks.lockedPad = lock?.pad || null;
     if (this.putting) {
+      this.calStale = false;
       // Pace for the cup, or (crazy golf) for the bend the putt is played to
       const to = this.target && !this.target.isPin ? this.target : world.cup;
       const dist = Math.hypot(to.x - ball.x, to.z - ball.z);
-      this.readSpeed = puttSpeedFor(world, ball, dirX, dirZ, dist);
+      const pKey = `${ball.x.toFixed(1)},${ball.z.toFixed(1)}|${to.x.toFixed(1)},${to.z.toFixed(1)}|${world.slick.toFixed(2)}`;
+      this._lastPlanSlick = world.slick;
+      const now = performance.now();
+      const pTurned = this.puttCal && Math.abs(Math.atan2(Math.sin(this.aimAngle - this.puttCal.angle), Math.cos(this.aimAngle - this.puttCal.angle))) > 0.015;
+      if (!this.puttCal || this.puttCal.key !== pKey || (pTurned && now - this.puttCal.at > 220)) {
+        this.readSpeed = puttSpeedFor(world, ball, dirX, dirZ, dist);
+        this.puttCal = { key: pKey, angle: this.aimAngle, at: now, speed: this.readSpeed };
+        this.puttCalStale = false;
+      } else {
+        this.readSpeed = this.puttCal.speed;
+        if (pTurned) this.puttCalStale = true;
+      }
       if (!this.puttMax) {
         this.puttMax = puttMeterMax(this.readSpeed);
         // Crazy golf: a full putt should be a real smash, one that could roll
@@ -1240,16 +1895,21 @@ export class Game {
       if (world.lane && this.puttPct == null) this.readPct = this.lanePace(dirX, dirZ, this.readPct);
       this.idealPct = this.puttPct ?? this.readPct;
       this.idealSpeed = puttSpeedAt(this.puttMax, this.idealPct);
-      const preview = previewPutt(world, ball, dirX, dirZ, this.idealSpeed);
+      const preview = this.previewPutt(dirX, dirZ, this.idealSpeed);
       this.effects.aimArc.hide();
       this.effects.ring.visible = false;
       const a = this.assists;
       // The whole roll, like the line on a pool table: where it goes, how it
       // breaks, where it stops (or drops)
-      this.effects.showPutt(preview.points, a.confirmLine && preview.holed, preview);
+      this.effects.showPutt(preview.points, a.confirmLine && preview.holed, preview, !!world.lane);
       this.previewPts = preview.points;
       this.landing = null; this.rest = null;
-      this.hud.showPuttMeter(this.idealPct);
+      // Read the side slope near the ball relative to the current aim.
+      const grade = [0, 0];
+      world.gradAt(ball.x + dirX * .25, ball.z + dirZ * .25, grade);
+      const crossfall = grade[0] * dirZ - grade[1] * dirX;
+      this.hud.showPuttMeter(this.idealPct, world.lane ? null : crossfall);
+      if (this.shotPlanOpen) this.refreshClubHud();
       // A tick when the read is right (while that help lasts)
       this.hud.setMeterCaption(a.confirmLine && preview.holed ? 'ok' : '');
       this.hud.setMeterFlag(this.idealPct, 'release');
@@ -1259,6 +1919,7 @@ export class Game {
       const aimDist = lock ? lock.dist : this.wantDist ?? this.targetDist;
       const dirX = this.dirX, dirZ = this.dirZ; // (the locked line, if a mushroom has it)
       this.slope = slopeAlong(world, ball, dirX, dirZ);
+      if (this.slope > 0) this.slope *= this.relicMods.uphillPenaltyMul;
       // The power at which a perfect swing STOPS the ball at the target (or at
       // the length dragged), worked out by test shots in still air: the wind
       // is the player's to allow for, nothing else. Re-solved when the club,
@@ -1279,40 +1940,76 @@ export class Game {
       // for a tap a hair before the bar tops out is a trap, not a skill
       // (locked on a mushroom, the exact power is shown however near the top it is)
       this.idealPower = want && (want < 96 || lock) ? want : null;
-      const launch = buildLaunch({
-        club: this.club, power: this.idealPower ?? 100, dirX, dirZ, lie: this.lie, slope: this.slope,
+      const launch = this.relicLaunch({
+        club: this.club, power: this.idealPower ?? 100, dirX, dirZ, lie: this.windAdjustedLie(dirX, dirZ, this.idealPower ?? 100), slope: this.slope,
       });
       const preview = previewShot(world, ball, launch);
       if (preview.blocked !== this.blocked) {
         this.blocked = preview.blocked;
         this.effects.aimArc.material.color.setHex(preview.blocked ? 0xff5a3c : 0xffffff);
         if (this.state === 'aim') {
-          if (preview.blocked) this.hud.demo('drag', { warn: '🌲' });
+          if (preview.blocked && !FINE_POINTER) this.hud.demo('drag', { warn: '🌲' });
           else this.showHint();
         }
       }
       this.effects.puttLine.hide();
       this.landing = { x: preview.landX, y: preview.landY, z: preview.landZ };
+      // A lofted arc looks tallest before its world-space apex from the tee.
+      // Keep that point with the shot plan so the camera can frame it at address.
+      this.teeArcCrown = null;
+      if (this.onTee) {
+        let steepest = -Infinity;
+        for (let i = 0; i < preview.points.length; i += 3) {
+          const x = preview.points[i], y = preview.points[i + 1], z = preview.points[i + 2];
+          const slope = (y - ball.y - 3) / (8 + Math.hypot(x - ball.x, z - ball.z));
+          if (slope > steepest) {
+            steepest = slope;
+            this.teeArcCrown = { x, y, z };
+          }
+        }
+      }
       const camDist = Math.hypot(preview.landX - this.camera.position.x, preview.landZ - this.camera.position.z);
-      this.rest = { x: preview.restX, z: preview.restZ, water: preview.water };
+      const surface = preview.restSurface === 'water' && world.biome.liquid === 'lava' ? 'lava' : preview.restSurface;
+      this.rest = { x: preview.restX, z: preview.restZ, water: preview.water, surface };
       this.effects.showAim(preview.points, preview.landX, world.heightAt(preview.landX, preview.landZ), preview.landZ, camDist, preview.roll, this.rest);
       this.previewPts = preview.points.concat(preview.roll);
       if (this.state === 'aim' || this.state === 'swing') this.refreshClubHud();
       // Sky rings hang along the first tee shot the caddie lines up
       if (this.strokes === 0 && this.state === 'aim' && this.round) this.gimmicks.hangRings(preview.points);
-      if (this.state === 'aim') { this.hud.hideMeter(); this.hud.setAction('swing', this.fullPower); }
+      if (this.state === 'aim') {
+        this.hud.hideMeter();
+        this.hud.setAction('swing', this.fullPower);
+        if (!this.hints.swing && !this.blocked) this.showHint();
+      }
     }
     this.planDirty = false;
   }
 
   showHint() {
+    if (!this.putting && this.strikeTip) {
+      this.hud.demo(null);
+      this.hud.hint(this.strikeTip);
+      return;
+    }
     if (this.putting) {
-      this.hud.demo(this.hints.putt < 3 ? 'drag' : null, { high: true });
+      if (this.toPin <= 5 && !this.world.lane) {
+        this.hud.demo(null);
+        this.hud.hint('');
+        return;
+      }
+      this.hud.demo(!this.world.lane && !FINE_POINTER && this.hints.putt < 3 ? 'drag' : null, { high: true });
       // (crazy golf: say it out loud, a few putts a round: this lane is for smashing)
-      if (this.world.lane && (this.round?.laneHints || 0) < 3) this.hud.hint('💥 Hit it hard: bank it off the rails');
+      if (this.world.lane && (this.round?.laneHints || 0) < 3) this.hud.hint('Bank off the rails. Arrows point downhill.');
+      else if (!this.hints.putt) this.hud.hint('Arrows run downhill. Release on the pace mark.');
       else this.hud.hint(this.hints.putt < 3 ? (FINE_POINTER ? 'A D to aim · W S for pace' : 'Drag ← → to aim · ↑ ↓ for pace') : '');
     } else {
-      this.hud.demo(this.hints.swing < 3 ? 'drag' : null);
+      if (!this.hints.swing) {
+        this.hud.demo(null);
+        const aim = FINE_POINTER ? 'A/D to aim · W/S for distance' : 'Drag sideways to aim, up or down for distance.';
+        this.hud.hint(aim);
+        return;
+      }
+      this.hud.demo(!FINE_POINTER && this.hints.swing < 3 ? 'drag' : null);
       this.hud.hint(this.hints.swing < 3 ? (FINE_POINTER ? 'A D to aim · W S for distance' : 'Drag ← → to aim · ↑ ↓ for distance') : '');
     }
   }
@@ -1324,6 +2021,7 @@ export class Game {
   /** Tap on the course (not a button). */
   tap(x, y) {
     if (this.paused) return;
+    if (this.continueAfterPutt()) return;
     // A mushroom to gather, or a dog to pat?
     if (x !== undefined && ['aim', 'settle', 'result', 'summary', 'cook', 'nabe'].includes(this.state)) {
       if (this.forage.tapAt(x, y) || this.dog.tapAt(x, y)) return;
@@ -1337,18 +2035,29 @@ export class Game {
     else if (this.state === 'result') this.pressNext();
   }
 
+  cancelDogFocus() {
+    this._dogFocusWeight = 0;
+    this._dogFocusCancelled = true;
+  }
+
   swingDown() {
     if (this.paused) return;
+    if (this.continueAfterPutt()) return;
     if (this.state === 'fishing') { this.fishing.tap(); return; }
     if (this.state === 'intro') { if (this.stateTime > 0.5) this.endIntro(); return; }
     if (this.state === 'flight') { this.fastForward = true; return; }
     if (this.state === 'aim') {
+      if (this.shotPlanOpen) { this.toggleShotPlan(); return; }
+      this.cancelDogFocus();
       // With friends the first press says READY; the swing waits for GO
       if (!this.net.clearToSwing()) return;
+      this.hud.clearCallouts();
       this.net.startSwing();
       this.walkIn = null; // swinging already: the camper is at the ball
       this.coachHeld = null;
       this.dwell = 0;
+      if (this.calStale && this.cal) { this.cal.at = 0; this.planDirty = true; }
+      if (this.puttCalStale && this.puttCal) { this.puttCal.at = 0; this.planDirty = true; }
       if (this.planDirty) this.updatePlan();
       this.hud.hint('');
       if (this.putting) {
@@ -1364,13 +2073,14 @@ export class Game {
         this.hud.setMeterSteps(null);
         this.hud.demo(null);
       } else {
+        this.driverRecording = this.club.id === 'driver' && this.camper.imported?.type === 'golfer' ? new DriverRecording(this.camper.look) : null;
         startSwing(this.swing);
         this.lockGrace = 0;
         // First swings are coached: the meter waits for you, then runs slow
         this.coach = [ 'hold', 0.6, 0.8 ][this.hints.swing] ?? null;
         this.setState('swing');
         this.hud.setSwinging(true);
-        this.hud.showSwingMeter(this.idealPower, this.coach ? 1 : 1 / (this.assists.tight * (this.mods?.tight ?? 1)));
+        this.hud.showSwingMeter(this.idealPower, 1 / this.swingTightness());
         this.hud.setMeterSteps(2);
         if (this.idealPower) {
           this.hud.setMeterCaption('');
@@ -1406,15 +2116,19 @@ export class Game {
   }
 
   releasePutt() {
+    if (this.puttStrike) return;
     this.charging = false;
     this.puttLatched = false;
-    this.hitPutt(Math.max(4, this.puttPower));
+    if (this.camper.look.model === 'golfer') {
+      this.puttStrike = { t: 0, dur: .18, power: Math.max(4, this.puttPower), charge: this.puttPower / 100 };
+    } else this.hitPutt(Math.max(4, this.puttPower));
   }
 
   advanceSwing() {
     // Swallow the over-eager tap right after power locks (a double tap, or a
     // tap that arrives as the bar tops out) so it cannot ruin the strike.
-    if (this.lockGrace > 0) return;
+    if (this.fullStrike || (this.swing.phase === 'power' && this.fullPower)) return;
+    if (this.lockGrace > 0 && !strikeInGoodWindow(this.swing.marker, this.swingTightness())) return;
     const event = swingClick(this.swing);
     if (event) this.handleSwingEvent(event);
   }
@@ -1429,7 +2143,10 @@ export class Game {
       this.hud.setMeterFlag(markerToPercent(SWING.LINE), 'tap');
       this.hud.setMeterSteps(3);
     } else if (event.type === 'strike') {
-      this.hitShot(event.timing);
+      const progress = this.clubRig.downProgress ?? 1;
+      if (this.camper.imported?.type === 'golfer' && progress < .999) {
+        this.fullStrike = { timing: event.timing, progress, theta: this.clubTheta, t: 0 };
+      } else this.hitShot(event.timing);
     }
   }
 
@@ -1443,10 +2160,14 @@ export class Game {
     if (!shot || shot.putt || !shot.shapeable || ball.mode !== 'air' || ball.landed) return;
     const k = (420 / Math.max(320, Math.min(window.innerWidth, 900))) * (this.steady ? 0.6 : 1);
     const side = Math.max(-1.3, Math.min(1.3, shot.bend + dx * 0.0045 * k));
-    ball.side += side - shot.bend;
-    shot.bend = side;
+    ball.side += (side - shot.bend) * this.relicMods.spinMul;
     const back = Math.max(-0.6, Math.min(0.9, shot.bite + dy * 0.004 * k));
-    ball.back = Math.max(0, ball.back + (back - shot.bite));
+    ball.back = Math.max(0, ball.back + (back - shot.bite) * this.relicMods.spinMul);
+    if (!shot.spinCredited && (side !== shot.bend || back !== shot.bite) && this.relicMods.spinMul > 1) {
+      this.triggerOwnedRelic('spinDoctor');
+      shot.spinCredited = true;
+    }
+    shot.bend = side;
     shot.bite = back;
     shot.replan = true;
     if (!shot.shaped) {
@@ -1463,10 +2184,26 @@ export class Game {
   beginFlight(wasPutt) {
     const { ball } = this;
     // (where it was, for a Mulligan: the stroke count before this shot, penalties and all)
-    this.lastFrom = { x: ball.x, z: ball.z, strokes: this.strokes, putts: this.putts };
+    this.lastFrom = {
+      x: ball.x, z: ball.z, strokes: this.strokes, putts: this.putts, streak: this.round.run.streak,
+      holePoints: this.holePoints, roundPoints: this.round.points,
+      bonuses: this.bonuses.map(b => ({ ...b })),
+      holeLog: { ...this.holeLog },
+      pureStreak: this.round.pureStreak || 0,
+      roundStats: { ...this.round.stats },
+      relicBonusPoints: this.round.run.relicStats.bonusPoints,
+      synergyById: { ...this.round.run.relicStats.bySynergy },
+      relicById: { ...this.round.run.relicStats.byRelic },
+      triggersByRelic: { ...this.round.run.relicStats.triggersByRelic },
+      rainTamedHole: this.round.run.rainTamedHole ?? null,
+      cocoaPaid: this._cocoaPaidThisHole,
+      campFairways: this.camp.stats.fairways || 0,
+    };
+    this.creditLaunchRelics(wasPutt);
     this.hud.setMulligan(false);
     this.shot = {
       putt: wasPutt,
+      closePutt: wasPutt && !this.world.lane && this.toPin <= 5 && !this.net.active,
       fromX: ball.x, fromZ: ball.z,
       fromSurface: this.onTee ? 'tee' : ball.surface,
       toPin: this.toPin,
@@ -1474,7 +2211,7 @@ export class Game {
       events: [], // (for the room's feed: what the shot did)
       shapeable: false, bend: 0, bite: 0, replan: false, shaped: false,
     };
-    this.follow = { t: 0, putt: wasPutt, dirX: this.dirX, dirZ: this.dirZ, x: ball.x, y: ball.y, z: ball.z, kind: this.clubKind(), size: this.clubSize || 1.3 };
+    this.follow = { t: 0, driver: !wasPutt && this.club.id === 'driver', putt: wasPutt, dirX: this.dirX, dirZ: this.dirZ, x: ball.x, y: ball.y, z: ball.z, kind: this.clubKind(), size: this.clubSize || 1.3 };
     this.hud.setMeterFlag(null);
     this.hud.setMeterSteps(null);
     this.hud.setSwinging(false);
@@ -1490,12 +2227,40 @@ export class Game {
     this.simAccumulator = 0;
   }
 
+  // The Golden Putter accepts a faster roll at the same impact angle. Slow
+  // only a ball that will drop on this step, leaving all misses untouched.
+  applyLipForgiveness(ball) {
+    const factor = this.relicMods?.lipForgivenessMul;
+    if (!(factor > 1) || ball.mode !== 'roll' || ball.cupLock) return;
+    const cup = this.world.cup, dx = cup.x - ball.x, dz = cup.z - ball.z;
+    if (dx * dx + dz * dz >= cup.r * cup.r) return;
+    const speed = Math.hypot(ball.vx, ball.vz);
+    if (!speed) return;
+    const offset = (ball.vx * dz - ball.vz * dx) / (speed * cup.r);
+    const limit = CUP_CAPTURE_SPEED * Math.sqrt(cup.r / CUP_R * Math.max(0, 1 - offset * offset));
+    if (speed > limit && speed <= factor * limit) {
+      ball.vx /= factor;
+      ball.vz /= factor;
+      return true;
+    }
+  }
+
+  previewPutt(dirX, dirZ, speed) {
+    if (this.relicMods.lipForgivenessMul === 1) return previewPutt(this.world, this.ball, dirX, dirZ, speed);
+    const ball = copyBall(this.ball);
+    puttBall(ball, { speed, dirX, dirZ });
+    this.applyLipForgiveness(ball);
+    const run = simulate(ball, this.world, null, { sample: 0.06, maxTime: 20, onStep: b => this.applyLipForgiveness(b) });
+    return { points: run.points, holed: ball.mode === 'holed', endX: ball.x, endZ: ball.z };
+  }
+
   /** Dry-run the shot so the camera knows where the ball will end up. */
   planShot() {
     const b = copyBall(this.ball);
     const events = [];
     let t = 0, landTime = b.landed ? b.time : null;
     while ((b.mode === 'air' || b.mode === 'roll') && t < 40) {
+      this.applyLipForgiveness(b);
       stepBall(b, this.world, this.env, SIM_DT, events);
       t += SIM_DT;
       if (landTime === null && b.landed) landTime = b.time;
@@ -1510,33 +2275,54 @@ export class Game {
     };
   }
 
+  approachSpinMultiplier(club) {
+    return club.id.startsWith('iron') || club.id === 'pw' || club.id === 'sw' ? this.relicMods.spinMul ?? 1 : 1;
+  }
+
+  relicLaunch(options) {
+    const launch = buildLaunch(options);
+    launch.back *= this.approachSpinMultiplier(options.club);
+    return launch;
+  }
+
+  swingTightness() {
+    return (this.coach ? 1 : this.assists.tight * (this.mods?.tight ?? 1) * this.relicMods.tightMul) * (this.steady ? 0.55 : 1);
+  }
+
   hitShot(timing) {
     const { ball } = this;
     // Later in the round the same miss costs more
-    const tight = (this.coach ? 1 : this.assists.tight * (this.mods?.tight ?? 1)) * (this.steady ? 0.55 : 1);
+    const tight = this.swingTightness();
     let strike = strikeFromTiming(Math.max(-1, Math.min(1, timing * tight)), this.club.loft, this.rng);
     // Locked on a mushroom, the meter is forgiving: a tap near the flag counts
     // as on it, and only a truly mistimed strike pushes the ball off the line
     let power = this.swing.power;
     if (this.locked && this.idealPower && Math.abs(power - this.idealPower) <= 10) power = this.idealPower;
     if (this.locked && strike.grade !== 'terrible') strike = { ...strike, yawDeg: 0, sidespinAdd: 0, speedFactor: 1, loftDelta: 0 };
-    const launch = buildLaunch({
+    const launchLie = this.windAdjustedLie(this.dirX, this.dirZ, power);
+    const launch = this.relicLaunch({
       club: this.club, power, dirX: this.dirX, dirZ: this.dirZ,
-      lie: this.lie, strike, scatter: this.locked ? 0 : this.rng() * 2 - 1, slope: this.slope,
+      lie: launchLie, strike, scatter: this.locked ? 0 : this.rng() * 2 - 1, slope: this.slope,
     });
     this.beginFlight(false);
+    if (launchLie !== this.lie) this.triggerOwnedRelic('tailwindSail');
+    this.shot.spinApproach = this.approachSpinMultiplier(this.club) > 1;
     launchBall(ball, launch);
     this.net.shot({ kind: 'full', x: this.shot.fromX, z: this.shot.fromZ, launch });
     this.plan = this.planShot();
     this.shot.chase = this.plan.landTime > 2.1;
     // A decent strike can be worked in the air
     this.shot.strike = strike;
+    this.strikeTip = '';
+    if (strike.sidespinAdd && (strike.grade === 'poor' || strike.grade === 'terrible')) {
+      this.strikeTip = strike.early
+        ? 'Early contact. Let the marker reach the gold band.'
+        : 'Late contact. Tap as the marker enters the gold band.';
+    }
     this.shot.lockPad = this.locked?.pad || null; // (a locked shot homes in on its mushroom: see updateFlight)
+    if (this.driverRecording) this.driverRecording.struck = true;
     this.shot.power = this.swing.power;
     this.shot.shapeable = strike.grade === 'pure' || strike.grade === 'good';
-    if (this.shot.shapeable && this.shot.chase && this.hints.spin < 4) {
-      this.hud.demo('shape', { low: true }); // (below the ball, not over it)
-    }
 
     const pure = strike.grade === 'pure';
     if (pure) {
@@ -1544,12 +2330,14 @@ export class Game {
       // Hit-stop: the ball holds on the face for a blink, and the frame jolts
       this.hitStop = 0.08;
       this.rig.addShake(0.05);
-      this.audio.vibrate(18);
     }
     else if (strike.grade === 'terrible') this.camper.feel('oops', 1.6);
-    this.audio.strike(this.swing.power, strike.grade);
+    this.audio.strike(this.swing.power, strike.grade, this.club.id, this.lie.id, strike.contact);
+    if (pure || (this.onTee && this.relicMods.shockwave)) this.effects.pureStrike(ball.x, ball.y, ball.z, this.dirX, this.dirZ);
+    if (this.lie.id === 'bunker') this.effects.sandSpray(ball.x, ball.y, ball.z, this.dirX, this.dirZ, power / 100);
+    else this.effects.divot(ball.x, ball.y, ball.z, this.dirX, this.dirZ, this.world.biome[this.lie.id], strike.grade, power / 100, this.world.heightAt);
     this.effects.strikeFlash(ball.x, ball.y, ball.z, pure);
-    this.effects.startTrail(pure ? 0xffd84a : 0xffffff);
+    this.effects.startTrail(pure ? 0xffd84a : 0xffffff, pure || this.relicMods.shockwave);
     this.rig.addShake(pure ? 0.22 : 0.12);
     this.hud.callout(describeStrike(strike), pure ? 'gold' : strike.grade === 'good' ? '' : 'bad');
 
@@ -1558,7 +2346,7 @@ export class Game {
       round.pureStreak += 1;
       this.holeLog.pures += 1;
       round.stats.pures += 1;
-      this.award(round.pureStreak > 1 ? `Pure strike ×${round.pureStreak}` : 'Pure strike', 50 * Math.min(5, round.pureStreak), true);
+      this.award(round.pureStreak > 1 ? `Pure strike ×${round.pureStreak}` : 'Pure strike', 50 * Math.min(5, round.pureStreak), true, this.relicMods.perfectBonusMul);
     } else {
       round.pureStreak = 0;
     }
@@ -1576,7 +2364,7 @@ export class Game {
     this.plan = this.planShot();
     this.audio.putt(speed);
     const off = (power - this.idealPct) / this.idealPct;
-    if (Math.abs(off) < 0.06) this.hud.callout('PERFECT PACE', 'gold small');
+    if (Math.abs(off) < 0.06 && !this.shot.closePutt) this.hud.callout('PERFECT PACE', 'gold small');
     if (this.hints.putt < 3) { this.hints.putt += 1; store.set(HINT_KEY, this.hints); }
   }
 
@@ -1586,12 +2374,9 @@ export class Game {
    * Wobbles). Cleared at the next hole.
    */
   gags(mods) {
-    if (this.rainFx) { this.scene.remove(this.rainFx); this.rainFx.geometry.dispose(); this.rainFx = null; }
     if (this.myCloud) { this.scene.remove(this.myCloud); this.myCloud = null; }
     this.sky.gloom = mods.rain ? 1 : 0;
     if (mods.rain) {
-      this.rainFx = buildRain(this.world, this.coarse);
-      if (this.rainFx) this.scene.add(this.rainFx);
       this.myCloud = makeRainCloud();
       this.scene.add(this.myCloud);
     }
@@ -1665,7 +2450,7 @@ export class Game {
     let best = null;
     for (const k of [1, 1.35, 1.75, 2.3, 3]) {
       const pct = Math.min(96, read * k);
-      const pv = previewPutt(world, ball, dirX, dirZ, puttSpeedAt(this.puttMax, pct));
+      const pv = this.previewPutt(dirX, dirZ, puttSpeedAt(this.puttMax, pct));
       const left = pv.holed ? -1 : total - pathInfo(pts, pv.endX, pv.endZ).along + Math.hypot(pv.endX - world.cup.x, pv.endZ - world.cup.z) * 0.3;
       if (!best || left < best.left - 0.5) best = { pct, left };
       if (pct >= 96) break;
@@ -1674,18 +2459,104 @@ export class Game {
     return best.pct;
   }
 
+  windAdjustedLie(dirX, dirZ, power) {
+    if (!this.round?.run?.relics.includes('tailwindSail')) return this.lie;
+    const along = this.env.windX * dirX + this.env.windZ * dirZ;
+    const speed = speedAt(this.club, power);
+    if (along <= 2 || speed <= 0) return this.lie;
+    // Convert mph to yards/sec and add 35% of the following wind to launch speed.
+    return { ...this.lie, speedFactor: this.lie.speedFactor + 0.35 * along * (1760 / 3600) / speed };
+  }
+
   /** This hole's cards and perk, applied to a lie: rough and sand may cost half. */
   perkLie(lie) {
     const p = this.mods;
-    if (!p) return lie;
     let sf = lie.speedFactor;
-    if (p.lieHalf && sf < 1) sf = 1 - (1 - sf) * 0.5;
-    if (p.power && p.power !== 1) sf *= p.power; // (the Rocket Ball)
+    if (lie.id === 'rough' || lie.id === 'bunker') sf = 1 - (1 - sf) * (this.relicMods?.liePenaltyMul ?? 1);
+    if (p?.lieHalf && sf < 1) sf = 1 - (1 - sf) * 0.5;
+    if (p?.power && p.power !== 1) sf *= p.power; // (the Rocket Ball)
+    if (lie.id === 'bunker' && this.round?.run?.relics.includes('bunkerRocket')) sf *= 1.12;
+    sf *= this.relicMods?.powerMul ?? 1;
     return sf === lie.speedFactor ? lie : { ...lie, speedFactor: sf };
   }
 
+  awardOwnedRelic(id, points) {
+    const run = this.round.run;
+    if (!run.relics.includes(id)) return false;
+    this.award(RELICS[id].label, points, true);
+    recordRelicTrigger(run, id, points);
+    return true;
+  }
+
+  triggerOwnedRelic(id) {
+    const run = this.round.run;
+    if (run.relics.includes(id)) recordRelicTrigger(run, id, 0);
+  }
+
+  creditLaunchRelics(putt) {
+    const run = this.round.run;
+    const weather = this.weather.getState();
+    if (this.relicMods.wetImmune && run.rainTamedHole !== this.round.index &&
+        (weather.wetness > 0 || weather.kind === 'rain' || weather.kind === 'storm' || this.mods?.rain)) {
+      this.triggerOwnedRelic('rainTamer');
+      run.rainTamedHole = this.round.index;
+    }
+    if (putt) {
+      this.triggerOwnedRelic('goldenPutter');
+      return;
+    }
+    this.triggerOwnedRelic('glassCannon');
+    this.triggerOwnedRelic('moonStone');
+    this.triggerOwnedRelic('steadyGlove');
+    if (!this.coach) this.triggerOwnedRelic('sweetSpot');
+    if (this.lie.id === 'rough' || this.lie.id === 'bunker') this.triggerOwnedRelic('sandMaster');
+    if (this.onTee) this.triggerOwnedRelic('featherTee');
+    this.triggerOwnedRelic('albatrossFeather');
+    const wind = this.world.spec.wind;
+    if (Math.hypot(wind.x * weather.windMul + weather.gustX, wind.z * weather.windMul + weather.gustZ) >= 5)
+      this.triggerOwnedRelic('windWhisperer');
+    if (this.slope > 0.025 * this.relicMods.uphillPenaltyMul) this.triggerOwnedRelic('uphillGoat');
+  }
+
+  creditStartBonus(total) {
+    const mods = this.relicMods;
+    for (const [id, points] of Object.entries(mods.bonusByRelic)) {
+      this.creditRelic(id, points);
+    }
+    for (const [id, points] of Object.entries(mods.bonusBySynergy ?? {})) this.creditSynergy(id, points);
+    this.creditRelic('luckyCollar', total - mods.bonusPts);
+  }
+
+  creditSynergy(id, points) {
+    if (!points) return;
+    this.round.run.relicStats.bonusPoints += points;
+    const totals = this.round.run.relicStats.bySynergy ??= {};
+    totals[id] = (totals[id] || 0) + points;
+  }
+
+  creditRelic(id, points) {
+    if (!points) return;
+    const run = this.round.run;
+    if (id === 'luckyCollar') {
+      const stats = run.relicStats;
+      const previous = stats.byRelic.luckyCollar || 0;
+      run.collarStarsAtHoleStart ??= previous;
+      if (previous > run.collarStarsAtHoleStart) {
+        stats.byRelic.luckyCollar = previous + points;
+        stats.bonusPoints += points;
+        return;
+      }
+    }
+    recordRelicTrigger(run, id, points);
+  }
+
   /** Add points; `now` pops it on screen immediately. */
-  award(label, points, now = false) {
+  award(label, points, now = false, relicMultiplier = 1) {
+    const baseAward = Math.round(points * this.dog.getTreatBuff().starBonusMul);
+    const synergyAward = Math.round(points * relicMultiplier * this.dog.getTreatBuff().starBonusMul);
+    this.creditSynergy('laserSight', synergyAward - baseAward);
+    points = Math.round(points * relicMultiplier * (this.relicMods?.bonusPtsMul ?? 1) * this.dog.getTreatBuff().starBonusMul);
+    this.creditRelic('luckyCollar', points - synergyAward);
     this.bonuses.push({ label, points });
     this.holePoints += points;
     this.round.points += points;
@@ -1702,25 +2573,43 @@ export class Game {
 
   updateFlight(dt) {
     const { ball, world, plan, shot } = this;
+    if (!shot.putt && !shot.overWater && ball.mode === 'air' && ball.time >= (shot.nextWaterRead || 0)) {
+      shot.nextWaterRead = ball.time + .12;
+      shot.overWater = world.surfaceAt(ball.x, ball.z) === 'water';
+    }
 
     // Drama: slow the last moment of a putt that is going to scare the hole
     let scale = 1;
     const cupDist = Math.hypot(world.cup.x - ball.x, world.cup.z - ball.z);
-    if (shot.putt && (plan.holed || plan.lipout) && cupDist < 1.6 && cupDist > 0.2) scale = 0.4;
-    else if (this.fastForward && ball.mode === 'roll') scale = 3;
+    if (this.fastForward) scale = ball.mode === 'air' ? 1.8 : 3;
+    else if (shot.putt && cupDist < .65 && cupDist > .18) scale = .82;
     // A long roll speeds itself up: nobody should stand watching a ball crawl
     else if (ball.mode === 'roll' && ball.time > 6) scale = 2.5;
     this.timeScale += (scale - this.timeScale) * Math.min(1, dt * 10);
     // ...and a long flight says it can be hurried
-    if (this.stateTime > 4 && !shot.ffHinted && !this.fastForward) { shot.ffHinted = true; this.hud.hint('Tap to speed it up ⏩'); }
+    if (this.stateTime > 4 && !shot.closePutt && !shot.ffHinted && !this.fastForward) { shot.ffHinted = true; this.hud.hint('Tap to speed it up ⏩'); }
 
     // (a pure strike holds the ball on the face for a moment first)
-    if (this.hitStop > 0) { this.hitStop -= dt; return; }
+    if (this.hitStop > 0) {
+      this.heldImpactFrame = true;
+      this.hitStop = Math.max(0, this.hitStop - dt);
+      return;
+    }
+    if (!shot.shapeHintShown && shot.shapeable && shot.chase && !shot.shaped &&
+        this.hints.spin < 4 && ball.time >= 0.5 && ball.mode === 'air' && !ball.landed) {
+      shot.shapeHintShown = true;
+      this.hud.demo('shape', { low: true });
+    }
     this.simAccumulator += dt * this.timeScale;
     this.events.length = 0;
     let steps = 0;
     while (this.simAccumulator >= SIM_DT && steps < 40 && (ball.mode === 'air' || ball.mode === 'roll')) {
-      stepBall(ball, world, this.env, SIM_DT, this.events);
+      const softenedLip = this.applyLipForgiveness(ball);
+      stepBall(ball, world, this.env, SIM_DT, this.events, softenedLip);
+      if (softenedLip && ball.mode === 'holed') {
+        this.round.run.relicStats.lipSaves++;
+        this.hud.callout('GOLDEN PUTTER · LIP SAVE!', 'small keep');
+      }
       // Off a friend's head, or into a friend's ball: a new flight, so a new plan
       if (this.net.bonkCheck(ball, null, null, this.shot.putt)) { this.plan = this.planShot(); this.shot.events.push('bonk'); }
       if (this.net.knockCheck(ball)) { this.plan = this.planShot(); this.shot.events.push('knock'); }
@@ -1764,7 +2653,7 @@ export class Game {
     }
     if (!shot.putt) {
       // Live yardage: the number climbing is half the fun of a good drive
-      let sub = '';
+      let sub = this.strikeTip ? (shot.strike?.early ? 'EARLY · TAP LATER' : 'LATE · TAP SOONER') : '';
       if (shot.shaped) {
         const b = Math.round(Math.abs(shot.bend) / 1.3 * 100);
         const parts = [];
@@ -1774,14 +2663,35 @@ export class Game {
       } else if (shot.shapeable && ball.mode === 'air' && !ball.landed) {
         sub = 'SWIPE TO SHAPE';
       }
+      if (ball.landed) {
+        const carry = Math.round(Math.hypot(ball.landX - shot.fromX, ball.landZ - shot.fromZ));
+        const run = Math.round(Math.hypot(ball.x - ball.landX, ball.z - ball.landZ));
+        sub = run ? `${carry}y CARRY · ${run}y RUN` : `${carry}y CARRY`;
+      }
       this.hud.setCarry(`${Math.round(Math.hypot(ball.x - shot.fromX, ball.z - shot.fromZ))}y`, sub);
     }
 
+    if (ball.mode === 'roll') {
+      this.audio.roll(Math.hypot(ball.vx, ball.vz), ball.surface);
+      if (this.weather.getState().wetness > 0.3 && this.time >= (this.nextWetSpray || 0)) {
+        this.effects.wetSpray(ball.x, ball.y, ball.z, ball.vx, ball.vz);
+        this.nextWetSpray = this.time + 0.12;
+      }
+    }
     for (const e of this.events) this.handleBallEvent(e);
     if (this.state !== 'flight') return;
 
-    // Camera
-    if (shot.putt) {
+    // Keep the native stroke visible through contact and its first follow-through.
+    const showStroke = this.camper.presentationScale && ball.time < (shot.putt ? .3 : .5);
+    if (!shot.putt && this.stateTime < 0.45 && this.follow) {
+      this.aimCamera(this.follow);
+    } else if (shot.closePutt && cupDist <= 6) {
+      // Keep the composed address view through the roll. The player sees the
+      // golfer, the ball crossing the lip, and the response in the same shot.
+      this.rig.stiffness = 7;
+    } else if (showStroke) {
+      this.rig.stiffness = 3;
+    } else if (shot.putt) {
       // Walk in behind the ball as it tracks toward the hole
       const d = cupDist || 1;
       // (no controls on screen now, so frame the ball lower)
@@ -1792,13 +2702,13 @@ export class Game {
       // rather than sweep through the golfer's head into the chase
       this.rig.watch(ball, 0.05);
       this.rig.stiffness = 3;
-    } else if (shot.chase && Math.hypot(plan.landX - shot.fromX, plan.landZ - shot.fromZ) < 85 && ball.mode === 'air') {
+    } else if (shot.chase && Math.hypot(plan.landX - shot.fromX, plan.landZ - shot.fromZ) < (this.club.loft >= 40 ? 120 : 85) && ball.mode === 'air' && !ball.landed) {
       this.rig.approach(ball, plan);
     } else if (shot.chase) {
       if (ball.time > plan.landTime - 1.05 || ball.mode !== 'air') {
-        this.rig.landing(ball, plan, shot.fromX, shot.fromZ);
+        this.rig.landing(ball, plan, shot.fromX, shot.fromZ, dt);
       } else {
-        this.rig.chase(ball);
+        this.rig.chase(ball, dt);
       }
     } else {
       this.rig.watch(ball, 0.1);
@@ -1832,21 +2742,56 @@ export class Game {
   checkRings() {
     const { ball, shot } = this;
     if (shot.putt || ball.mode !== 'air') return;
-    for (const ring of this.gimmicks.ringsHit(ball)) {
+    const magnet = this.round.run.relics.includes('ringMagnet');
+    const hits = this.gimmicks.ringsHit(ball);
+    if (magnet) {
+      // Gimmicks uses a 3.6-yard hoop and 0.3 yards of capture tolerance.
+      for (const ring of this.gimmicks.rings) {
+        if (!ring.hit && Math.hypot(ball.x - ring.p.x, ball.y - ring.p.y, ball.z - ring.p.z) < 3.9 * 1.35) {
+          ring.hit = true;
+          hits.push(ring);
+        }
+      }
+      if (hits.length) this.gimmicks.highlightRings();
+    }
+    for (const ring of hits) {
       shot.rings = (shot.rings || 0) + 1;
       this.hud.callout(shot.rings > 1 ? `RING ×${shot.rings}` : 'RING!', 'gold small');
       this.dog.on('ring');
       this.camper.feel('joy', 1.2);
-      this.award(`Sky ring ×${shot.rings}`, 150 * shot.rings, true);
+      const base = 150 * shot.rings;
+      this.award(`Sky ring ×${shot.rings}`, magnet ? base * 1.5 : base, true);
       this.effects.strikeFlash(ring.p.x, ring.p.y, ring.p.z, true);
-      if (this.gimmicks.ringsDone) {
+      const complete = this.gimmicks.ringsDone && ring === hits[hits.length - 1];
+      if (magnet) recordRelicTrigger(this.round.run, 'ringMagnet', (base + (complete ? 500 : 0)) * 0.5);
+      if (complete) {
         ball.vx *= 1.06; ball.vz *= 1.06;
         shot.replan = true;
         this.hud.callout('RING MASTER!', 'gold');
-        this.award('All three rings', 500, true);
+        this.award('All three rings', magnet ? 750 : 500, true);
         this.audio.fanfare(2);
       }
     }
+  }
+
+  tryWaterSkip(e) {
+    const { ball, world, relicMods } = this;
+    if (!relicMods.waterSkip || this.waterSkipUsed || world.biome.liquid === 'lava') return false;
+    this.waterSkipUsed = true;
+    this.round.run.waterAttemptHole = this.round.index;
+    if (this.rng() >= relicMods.waterSkipChance) {
+      this.saveRoundProgress();
+      return false;
+    }
+    bounceOffWater(ball, e.y, BALL_R);
+    this.triggerOwnedRelic('bouncyCork');
+    this.round.run.relicStats.waterSkips++;
+    this.saveRoundProgress();
+    this.plan = this.planShot();
+    if (this.audio.skip) this.audio.skip(1);
+    else this.audio.bounce(8, 'fairway');
+    this.hud.callout('CORK SKIP!', 'gold');
+    return true;
   }
 
   handleBallEvent(e) {
@@ -1864,15 +2809,35 @@ export class Game {
     }
     switch (e.type) {
       case 'land':
+        if (this.shot.overWater && e.surface === 'green') {
+          this.shot.reaction = this.arrivalReaction = 'carry';
+          this.camper.feel('cheeky', 1.2);
+        }
         if (this.hints.spin < 4) this.hud.demo(null);
-        fx.puff(e.x, e.y, e.z, e.surface, Math.min(1.6, e.speed / 18));
+        fx.puff(e.x, e.y, e.z, e.surface, Math.min(1.6, e.speed / 18), true);
         this.audio.bounce(e.speed * 0.5, e.surface);
         break;
       case 'bounce':
+        if (this.shot.spinApproach && !this.shot.spinCredited && e.surface === 'green' &&
+            this.ball.back > 0 && this.shot.events.length === 2 && this.shot.events[0] === 'land') {
+          this.triggerOwnedRelic('spinDoctor');
+          this.shot.spinCredited = true;
+        }
         fx.puff(e.x, e.y, e.z, e.surface, Math.min(1, e.speed / 12));
         this.audio.bounce(e.speed, e.surface);
         break;
       case 'tree':
+        if (this.awardOwnedRelic('ricochetBark', 250)) {
+          const b = this.ball;
+          const heading = Math.atan2(b.vz, b.vx);
+          const target = Math.atan2(this.world.cup.z - e.z, this.world.cup.x - e.x);
+          const delta = Math.atan2(Math.sin(target - heading), Math.cos(target - heading));
+          const turned = heading + delta * 0.4;
+          const speed = Math.hypot(b.vx, b.vz);
+          b.vx = Math.cos(turned) * speed;
+          b.vz = Math.sin(turned) * speed;
+          this.shot.replan = true;
+        }
         this.audio.tree();
         fx.puff(e.x, e.y, e.z, 'rough', 1.2);
         if (!this.shot.treeCalled) { this.hud.callout('TIMBER!', 'bad small'); this.shot.treeCalled = true; }
@@ -1885,16 +2850,20 @@ export class Game {
         break;
       case 'wall':
         // Off the rail: a crazy-golf clack
-        this.audio.bounce(Math.min(8, e.speed * 2), 'tee');
+        this.audio.bounce(Math.min(8, e.speed * 2), 'wall');
         break;
       case 'lipout':
+        this.shot.reaction = 'rim';
+        this.shot.rimTime = this.time;
         this.audio.lipOut();
         this.hud.callout('LIP OUT!', 'bad');
         break;
       case 'splash':
-        this.reportShot('water');
-        fx.splash(e.x, e.y, e.z);
+        fx.waterSplash(e.x, e.y, e.z, e.speed);
+        if (this.tryWaterSkip(e)) break;
+        this.shot.reaction = this.arrivalReaction = 'splash';
         this.audio.splash();
+        this.reportShot('water');
         this.dog.on('splash');
         this.camper.feel('oops', 2.5);
         this.penalty(this.world.biome.liquid === 'lava' ? 'LAVA' : 'WATER');
@@ -1953,8 +2922,25 @@ export class Game {
     const { items, targets } = this.net.shopStock();
     this.cardOpen = true; // (keep the result card from tucking away under it)
     this.hud.showShop({
-      points: this.round.points, items, targets,
-      onBuy: (id, to) => this.net.buy(id, to),
+      points: this.round.points, items: items.filter(item => !item.soloOnly || !this.round.net), targets,
+      onBuy: (id, to) => {
+        if (CARDS[id]?.soloOnly && this.round.net) return false;
+        if (!this.net.buy(id, to)) return false;
+        if (id === 'relicReroll' || id === 'mysteryRelic') {
+          // NetPlay queued this purchase for the next hole. Both effects resolve now.
+          this.round.shopNext.pop();
+          if (id === 'relicReroll') this.round.run.rerolls = (this.round.run.rerolls ?? 1) + 2;
+          else {
+            this.round.mysteryDraft = { scheduled: this.round.pendingDraft != null };
+            this.round.pendingDraft ??= this.round.index - 1;
+            this.nextHole = null;
+            this.openRelicDraft(() => this.dip(() => this.startHole()));
+          }
+        }
+        if (id === 'treatbag') this.round.run.treats += CARDS[id].treats;
+        this.saveRoundProgress();
+        return true;
+      },
       onClose: () => { const btn = this.hud.layer.querySelector('.shop-btn b'); if (btn) btn.textContent = `★ ${this.round.points.toLocaleString()}`; },
     });
     this.audio.tap();
@@ -1965,19 +2951,57 @@ export class Game {
     const f = this.lastFrom;
     if (this.state !== 'aim' || !f || !(this.mulligans > 0)) return;
     this.mulligans -= 1;
+    const freeUndo = this.cardMulligans <= 0;
+    if (freeUndo) {
+      this.round.run.mulligansUsed++;
+      this.round.run.relicStats.mulligansSaved++;
+    } else this.cardMulligans--;
+    if (f.synergyById) this.round.run.relicStats.bySynergy = { ...f.synergyById };
+    if (f.relicById) this.round.run.relicStats.byRelic = { ...f.relicById };
+    if (f.triggersByRelic) {
+      this.round.run.relicStats.triggersByRelic = { ...f.triggersByRelic };
+      this.round.run.rainTamedHole = f.rainTamedHole;
+    }
+    const run = this.round.run;
+    if (f.cocoaPaid === false && this._cocoaPaidThisHole) {
+      delete run.cocoaHole;
+      this._cocoaPaidThisHole = false;
+    }
+    const featherUndo = run.relics.includes('albatrossFeather') && !run.featherUndoUsed;
+    if (freeUndo) {
+      this.triggerOwnedRelic(featherUndo ? 'albatrossFeather' : 'mulliganPocket');
+      if (featherUndo) run.featherUndoUsed = true;
+    }
+    if (f.relicBonusPoints != null) this.round.run.relicStats.bonusPoints = f.relicBonusPoints;
+    this.round.run.streak = f.streak;
+    if (typeof f.holePoints === 'number') this.holePoints = f.holePoints;
+    if (typeof f.roundPoints === 'number') { this.round.points = f.roundPoints; this.hud.setPoints(this.round.points); }
+    if (Array.isArray(f.bonuses)) this.bonuses = f.bonuses.map(b => ({ ...b }));
+    if (f.holeLog) this.holeLog = { ...f.holeLog };
+    if (typeof f.pureStreak === 'number') this.round.pureStreak = f.pureStreak;
+    if (f.roundStats) this.round.stats = { ...f.roundStats };
+    if (typeof f.campFairways === 'number' && this.camp.stats.fairways > f.campFairways) {
+      this.camp.stats.fairways = f.campFairways;
+      store.set(CAMP_KEY, this.camp);
+    }
     this.lastFrom = null;
     this.strokes = f.strokes;
     this.putts = f.putts;
     placeBall(this.ball, this.world, f.x, f.z);
-    this.hud.callout('↩️ MULLIGAN!', 'small');
     this.audio.whoosh();
     this.updateScoreHud();
     this.beginAim();
+    const pocket = !featherUndo && run.relics.includes('mulliganPocket');
+    this.hud.callout(freeUndo ? (pocket ? 'MULLIGAN POCKET · FREE UNDO!' : 'FREE RELIC UNDO!') : '↩️ MULLIGAN!', 'small');
   }
 
   /** Tell the room what my shot did, if it was anything worth hearing (once a shot). */
   reportShot(mode) {
     const { shot, ball, world } = this;
+    if (shot?.fromSurface === 'tee' && !shot.knocked && !shot.streakCounted) {
+      shot.streakCounted = true;
+      this.round.run.streak = nextFairwayStreak(this.round.run.streak, mode === 'rest' && ball.surface === 'fairway');
+    }
     if (!shot || shot.reported || !this.net.active) return;
     shot.reported = true;
     const h = classify({
@@ -2011,20 +3035,18 @@ export class Game {
     const a = this.audio;
     this.setState('fishing');
     this.hud.setControlsVisible(false); // (the club and swing button come back with the ball)
-    // Two games take turns. Lose two balls running and the third trip is the
+    // Lose two balls running and the third trip is the
     // golden ball: catch it and those two strokes come back as well, so the
     // water has cost nothing. It can never give back more than it took.
     const round = this.round;
-    const trips = round.stats.waters = (round.stats.waters || 0) + 1;
-    const mode = (round.waterLost || 0) >= 2 ? 'gold' : ['drop', 'steer'][(trips - 1) % 2];
+    round.stats.waters = (round.stats.waters || 0) + 1;
+    const mode = (round.waterLost || 0) >= 2 ? 'gold' : 'rescue';
     this.fishing.start({
       mode,
       level: this.assists.level,
-      color: this.world.biome.water,
-      hint: this.hints.fish < 6,
       sounds: {
         drop: () => a.whoosh(),
-        hooked: () => a.tap(), bump: () => a.bounce(6, 'rough'),
+        hooked: () => a.tap(),
         catch: () => { a.reward(4); a.vibrate?.(30); },
         fish: () => a.reward(0),
         miss: () => a.penalty(),
@@ -2115,6 +3137,7 @@ export class Game {
     const carried = Math.hypot(ball.x - shot.fromX, ball.z - shot.fromZ);
     if (this.strokes === 1) this.holeLog.teeToPin = toPin; // the par-3 contest
     const surface = ball.surface;
+    if (shot.fromSurface === 'bunker' && surface === 'green') this.awardOwnedRelic('bunkerRocket', 300);
     const par = world.spec.par;
 
     if (shot.putt) {
@@ -2131,7 +3154,12 @@ export class Game {
         this.updateScoreHud();
         return;
       }
-      this.hud.callout(`${feet(toPin)} ft left`, 'small');
+      const ux = (world.cup.x - shot.fromX) / Math.max(.01, shot.toPin);
+      const uz = (world.cup.z - shot.fromZ) / Math.max(.01, shot.toPin);
+      const beyond = (ball.x-world.cup.x)*ux + (ball.z-world.cup.z)*uz;
+      const miss = Math.abs(beyond) < toPin * .65 ? 'Missed the line' : beyond > 0 ? 'Rolled past' : 'Finished short';
+      shot.reaction ??= 'miss';
+      this.hud.callout(`${miss} · ${feet(toPin)} ft left`, 'small');
       if (shot.toPin > 8 && toPin < 1.2) this.award('Great lag putt', 100, true);
     } else {
       if (shot.fromSurface === 'tee' && par > 3) {
@@ -2181,20 +3209,44 @@ export class Game {
   // Holing out
   // ===========================================================================
 
+  continueAfterPutt() {
+    if (this.paused || !this.shot?.closePutt) return false;
+    if (this.state === 'holed') this.finishHole();
+    else if (this.state === 'settle' && ['miss', 'rim'].includes(this.shot.reaction)) this.afterSettle();
+    else return false;
+    return true;
+  }
+
   holed(e) {
     const { shot, world, round } = this;
+    if (shot.closePutt) shot.reaction = shot.gimme ? 'miss' : 'made';
     const par = world.spec.par;
+    if (!shot.knocked && !shot.gimme && (e.edgeSave || e.lipSave)) {
+      if (round.run.relics.includes('magneticLip')) {
+        this.triggerOwnedRelic('magneticLip');
+        const stats = round.run.relicStats;
+        stats.magneticLipSaves = (stats.magneticLipSaves || 0) + 1;
+      }
+      if (shot.putt && round.run.relics.includes('goldenPutter')) {
+        const stats = round.run.relicStats;
+        stats.goldenPutterSaves = (stats.goldenPutterSaves || 0) + 1;
+      }
+    }
+    if (shot.fromSurface === 'bunker') this.awardOwnedRelic('bunkerRocket', 300);
     this.holeLog.holed = true;
     this.net.holedOut();
     if (!shot.putt && this.holeLog.onGreenIn === null) { this.holeLog.onGreenIn = this.strokes; this.holeLog.firstProximity = 0; }
     this.effects.endTrail();
     this.hud.setCarry(null);
-    this.audio.cup();
-    this.music.accent();
+    const under = par - this.strokes;
+    const style = this.strokes === 1 ? 'ace' : under >= 2 ? 'eagle' : under === 1 ? 'birdie' : 'par';
+    this.audio.holed(this.strokes === 1 ? 4 : Math.max(0, Math.min(3, under + 1)));
+    if (under > 0) this.music.playStinger(under >= 2 ? 'eagle' : 'birdie');
+    else this.music.accent();
     this.sink = 0.001;
     this.timeScale = 1;
-    this.effects.confetti(world.cup.x, world.cup.y, world.cup.z, 70 + Math.max(0, par - this.strokes) * 50);
-    this.rig.addShake(0.08);
+    this.effects.celebrate(world.cup.x, world.cup.y, world.cup.z, style);
+    if (!shot.closePutt) this.rig.addShake(0.08);
 
     if (shot.knocked) {
       this.hud.callout(`KNOCKED IN! THANKS ${shot.by.toUpperCase()}`, 'gold');
@@ -2214,6 +3266,7 @@ export class Game {
     const d = this.strokes - par;
     if (d < 0) this.dog.on('birdie');
     const scoreBonus = d <= -2 ? 1500 : d === -1 ? 600 : d === 0 ? 200 : d === 1 ? 50 : 0;
+    if (d <= -2 && this.awardOwnedRelic('eagleEye', scoreBonus)) round.run.rerolls = (round.run.rerolls ?? 1) + 1;
     if (scoreBonus) this.award(scoreName(this.strokes, par).replace('!', ''), scoreBonus);
 
     this.setState('holed');
@@ -2228,7 +3281,8 @@ export class Game {
    */
   startCooking(then) {
     const { world } = this;
-    const spot = Grill.place(world, this.scenery.placed);
+    const spot = Grill.place(world, this.scenery.placed) ?? fallbackSpot;
+    if (!spot) { then(); return; }
     const y = world.heightAt(spot.x, spot.z);
     // Camera stands on the green side of the fire, the skewer across its view
     const view = Math.atan2(world.cup.z - spot.z, world.cup.x - spot.x);
@@ -2313,6 +3367,11 @@ export class Game {
       if (last) reportPlay('round-completed', round);
     }
     const card = this.cardData();
+    const doneIndex = round.index;
+    if (shouldDraftAfterHole(doneIndex, round.holes.length) && !round.run.holesDrafted.includes(doneIndex)) round.pendingDraft = doneIndex;
+    this.dog.endInteraction();
+    this.dog.consumeHoleBuff();
+    delete round.run.buffHole;
     round.index += 1;
     round.live = null;
     store.set(SAVE_KEY, round);
@@ -2328,10 +3387,13 @@ export class Game {
       this.nextHole = null;
       this.audio.tap();
       this.hud.clearLayer();
-      this.dip(() => { if (last) this.showSummary(); else this.startHole(); });
+      if (last) this.dip(() => this.showSummary());
+      else if (round.pendingDraft != null) this.openRelicDraft(() => this.dip(() => this.startHole()));
+      else this.dip(() => this.startHole());
     };
     this.hud.showResult({
       title: scoreName(this.strokes, par),
+      target: round.islandTarget?.strokes[doneIndex],
       kind: d < 0 ? 'gold' : '',
       strokes: this.strokes, par,
       bonuses: this.bonuses,
@@ -2362,13 +3424,19 @@ export class Game {
   }
 
   /** The hot pot on the campfire. back() returns to the summary card. */
-  startNabe(back) {
+  startNabe(back, practice = false) {
     this.hud.clearLayer();
     this.camperUi.hidePoses();
     this.setState('nabe');
     this.setCampPose('warm');
-    this.nabeBack = back;
-    this.nabe.open(() => { this.setState('summary'); back(); });
+    this.nabeBack = () => {
+      if (!practice) {
+        this.setState('summary');
+        this.setCampPose('sit');
+      }
+      back();
+    };
+    this.nabe.open(this.nabeBack, practice);
     this.audio.whoosh();
   }
 
@@ -2376,12 +3444,14 @@ export class Game {
     const res = this.nabe.eat();
     if (!res) return;
     this.nabe.close();
-    this.round.nabeDone = true;
+    if (!this.nabe.practice) {
+      this.round.nabeDone = true;
+      this.earn('nabe');
+    }
     const names = res.glow ? 'MOONLIGHT NABE' : res.gold ? 'GOLDEN NABE' : res.kinds >= 2 ? 'FOREST NABE' : 'CAMP NABE';
     const stars = '★'.repeat(res.stars) + '☆'.repeat(3 - res.stars);
     this.hud.callout(res.stars === 3 ? `PERFECT ${names}!` : names, res.stars === 3 ? 'gold' : '');
     this.audio.fanfare(res.stars);
-    this.earn('nabe');
     this.dog.react('hop', 2.5);
     this.dog.hearts(4);
     this.setCampPose('cheer');
@@ -2392,12 +3462,11 @@ export class Game {
       this.nabe.boils > 1 ? `Boiled over ${this.nabe.boils} times` : this.nabe.boils ? 'Boiled over once' : 'Never boiled over',
     ].filter(Boolean);
     const node = document.createElement('div');
-    node.className = 'overlay';
-    node.innerHTML = `<div class="card nabe-card"><h2>${names}</h2><h1 class="gold stars">${stars}</h1>${lines.map((l) => `<p>${l}</p>`).join('')}<button class="btn" data-a="ok">BACK TO THE FIRE</button></div>`;
+    node.className = 'overlay nabe-served';
+    node.innerHTML = `<div class="card nabe-card"><h2>${names}</h2><h1 class="gold stars">${stars}</h1>${lines.map((l) => `<p>${l}</p>`).join('')}<button class="btn" data-a="ok">${this.nabe.practice ? 'BACK TO CLUBHOUSE' : 'BACK TO THE FIRE'}</button></div>`;
     node.querySelector('[data-a="ok"]').addEventListener('click', () => {
       this.audio.tap();
-      this.setCampPose('sit');
-      this.setState('summary');
+      this.nabe.dish.visible = false;
       this.hud.clearLayer();
       this.nabeBack?.();
     });
@@ -2418,6 +3487,15 @@ export class Game {
         best = true;
       }
     }
+    let islandBest = null;
+    if (round.island) {
+      const records = store.get('threewood.island.best') || {};
+      const result = finishIslandRound(records[round.island], total, round.scores);
+      best = result.improved;
+      records[round.island] = result.record;
+      islandBest = result.record.score;
+      store.set('threewood.island.best', records);
+    }
     if (round.daily) {
       const all = store.get(DAILY_KEY) || {};
       const prev = all[round.seed];
@@ -2437,12 +3515,21 @@ export class Game {
     card.holes.forEach((h) => { h.current = false; });
     const outfits = this.newOutfits;
     this.newOutfits = [];
+    const stats = round.run.relicStats;
+    // Older rounds counted putt attempts. Only confirmed saves qualify for MVP.
+    const relicSummary = { ...stats, triggersByRelic: {
+      ...stats.triggersByRelic,
+      magneticLip: stats.magneticLipSaves || 0,
+      goldenPutter: stats.goldenPutterSaves ?? stats.lipSaves ?? 0,
+    } };
     const showCard = () => this.hud.showSummary({
-      total, par, strokes, points: round.points, best, seed: round.seed, card, outfits,
+      islandBest,
+      onReplayIsland: round.island && !this.net.active ? () => this.startFromTitle('island', round.island) : null,
+      run: round.run, relicSummary, ingredients: this.forage.total + Math.min(4, round.fishTotal || 0), island: round.island, total, par, strokes, points: round.points, best, seed: round.seed, card, outfits,
       board: this.net.active && this.net.players.length > 1 ? this.net.standings(total) : null,
       awards: this.net.active && this.net.players.length > 1 ? this.net.awards() : null,
-      onCamp: () => this.campPoses(showCard),
-      onNabe: round.nabeDone ? null : () => this.startNabe(showCard),
+      onCamp: this.campView && (() => this.campPoses(showCard)),
+      onNabe: !this.campView || round.nabeDone ? null : () => this.startNabe(showCard),
       stats: [
         { label: 'FAIRWAYS', value: `${st.fairways}/${st.fairwayChances}` },
         { label: 'GREENS IN REG', value: `${st.gir}/${round.holes.length}` },
@@ -2467,8 +3554,10 @@ export class Game {
         this.showTitle();
       },
       onShare: async (button) => {
-        const url = `${location.origin}${location.pathname}?seed=${encodeURIComponent(round.seed)}`;
-        const text = `I shot ${total === 0 ? 'even par' : total > 0 ? `+${total}` : total} on ThreeWood course ${round.seed}. Beat it:`;
+        const url = location.origin + location.pathname + (round.island ? '?island=' + round.island : '?seed=' + encodeURIComponent(round.seed));
+        const text = round.island
+          ? `Island Three - ${round.island}\n${round.scores.map(h => h.strokes === h.par ? 'E' : (h.strokes > h.par ? '+' : '') + (h.strokes - h.par)).join(' ')}\nMy score: ${total > 0 ? '+' : ''}${total}. Your turn!`
+          : `I shot ${total === 0 ? 'even par' : total > 0 ? `+${total}` : total} on ThreeWood course ${round.seed}. Beat it:`;
         try {
           if (navigator.share) await navigator.share({ title: 'ThreeWood', text, url });
           else { await navigator.clipboard.writeText(`${text} ${url}`); button.textContent = 'LINK COPIED'; }
@@ -2498,24 +3587,29 @@ export class Game {
   // ===========================================================================
 
   openMenu() {
-    if (!this.round || this.paused || this.state === 'result' || this.state === 'summary' || this.state === 'fishing' || this.state === 'cook') return;
+    if (!this.round || this.paused || this.state === 'result' || this.state === 'draft' || this.state === 'summary' || this.state === 'fishing' || this.state === 'nabe' || this.state === 'cook') return;
     this.paused = true;
-    this.audio.tap();
+    this.audio.playMenuOpen();
     this.hud.showMenu({
       muted: this.audio.muted,
+      sfxVolume: Math.round(100 * this.audio.getSfxVolume()),
+      musicVolume: Math.round(100 * this.music.getVolume()),
       music: this.music.enabled,
       card: this.cardData(),
+      onReplay: this.lastDrive ? () => this.showDriverReplay() : null,
       onResume: () => this.closeMenu(),
       onMute: () => { this.audio.setMuted(!this.audio.muted); return this.audio.muted; },
       sky: this.sky.mode,
       onSky: () => this.sky.cycleMode(),
       steady: this.steady,
-      onSteady: () => { this.steady = !this.steady; store.set(STEADY_KEY, this.steady); return this.steady; },
+      onSteady: () => this.toggleSteadyMeter(),
       onMusic: () => this.toggleMusic(),
       onHelp: () => this.hud.showHelp(() => this.openMenuAgain()),
       onFishing: () => this.practiceFishing(() => this.openMenuAgain()),
       onQuit: () => { this.paused = false; this.net.leave(); this.hud.clearLayer(); this.showTitle(); },
     });
+    this.hud.sfxVol?.addEventListener('input', e => this.audio.setSfxVolume(Number(e.target.value) / 100));
+    this.hud.musicVol?.addEventListener('input', e => this.music.setVolume(Number(e.target.value) / 100));
   }
 
   toggleMusic() {
@@ -2525,39 +3619,83 @@ export class Game {
 
   openMenuAgain() { this.paused = false; this.openMenu(); }
 
-  /**
-   * Practice fishing: the three games in turn, for as long as you like, with
-   * nothing at stake. Runs on its own clock so it works from the title and
-   * from the pause menu, where the game itself is standing still.
-   */
+  /** The pond reopens after each practice catch until the player chooses Done. */
   practiceFishing(onClose) {
     const a = this.audio;
-    const modes = ['drop', 'steer', 'gold'];
-    let i = 0, last = performance.now(), open = true;
     this.hud.clearLayer();
     const next = () => this.fishing.start({
-      mode: modes[i++ % modes.length],
+      mode: 'practice',
       level: 0.3,
-      color: this.world.biome.liquid === 'lava' ? 0x3c9cc4 : this.world.biome.water,
-      hint: true,
       sounds: {
-        drop: () => a.whoosh(), hooked: () => a.tap(), bump: () => a.bounce(6, 'rough'),
+        drop: () => a.whoosh(), hooked: () => a.tap(),
         catch: () => a.reward(4), fish: () => a.reward(0), miss: () => a.penalty(),
       },
       onDone: next,
-      onClose: () => { open = false; onClose(); },
+      onClose,
     });
     next();
-    const tick = (now) => {
-      if (!open) return;
-      this.fishing.update(Math.min(0.05, (now - last) / 1000));
-      last = now;
-      requestAnimationFrame(tick);
+  }
+
+  async showDriverReplay() {
+    const token = this.replayToken = {};
+    this.hud.clearLayer();
+    const back = document.createElement('button');
+    this.hud.root.classList.add('driver-review');
+    back.className = 'btn replay-back';
+    back.textContent = 'BACK TO MENU';
+    back.onclick = () => {
+      this.endDriverReplay();
+      this.openMenuAgain();
     };
-    requestAnimationFrame(tick);
+    this.hud.layer.append(back);
+    try {
+      const replay = await createDriverReplay(this.renderer, this.lastDrive);
+      if (this.replayToken !== token) { replay.dispose(); return; }
+      this.driverReplay = replay;
+      const angle = document.createElement('button');
+      angle.className = 'btn replay-angle';
+      angle.textContent = 'FRONT VIEW';
+      angle.onclick = () => { angle.textContent = replay.switchView() ? 'FRONT VIEW' : 'SIDE VIEW'; };
+      const controls = document.createElement('div');
+      controls.className = 'replay-controls';
+      const play = document.createElement('button');
+      play.className = 'btn';
+      play.textContent = 'PAUSE';
+      play.onclick = () => {
+        replay.toggle();
+        play.textContent = replay.playing ? 'PAUSE' : 'PLAY';
+      };
+      const scrub = document.createElement('input');
+      scrub.type = 'range';
+      scrub.min = '0';
+      scrub.max = String(replay.duration);
+      scrub.step = '0.008';
+      scrub.value = '0';
+      scrub.setAttribute('aria-label', 'Driver replay time');
+      scrub.oninput = () => {
+        replay.seek(Number(scrub.value));
+        play.textContent = 'PLAY';
+      };
+      this.replayScrub = scrub;
+      controls.append(play, scrub);
+      this.hud.layer.append(angle, controls);
+    } catch (error) {
+      if (this.replayToken === token) back.textContent = 'REPLAY UNAVAILABLE · BACK';
+      console.warn('Driver replay could not load', error);
+    }
+  }
+
+  endDriverReplay() {
+    this.hud.root.classList.remove('driver-review');
+    this.replayToken = null;
+    this.replayScrub = null;
+    this.driverReplay?.dispose();
+    this.driverReplay = null;
   }
 
   closeMenu() {
+    this.audio.playMenuClose();
+    this.endDriverReplay();
     this.paused = false;
     this.hud.clearLayer();
     if (this.state === 'intro') {
@@ -2575,17 +3713,38 @@ export class Game {
     if (this.manual) return;
     const raw = this.clock.getDelta();
     const dt = Math.min(raw, 0.05);
+    if (this.driverReplay) {
+      this.driverReplay.render(dt);
+      this.replayScrub.value = this.driverReplay.time;
+      return;
+    }
+    if (this.fishing.active) {
+      // The course can stay paused during a visit to the practice pond.
+      if (this.state !== 'fishing' || !this.paused) this.fishing.update(dt);
+      return;
+    }
     this.adaptQuality(raw);
     this.music.setMuffled(this.paused);
     if (!this.paused) this.update(dt);
-    this.updateVisuals(dt);
+    this.updateVisuals(this.paused && this.driverRecording ? 0 : dt);
     this.renderer.render(this.scene, this.camera);
     this.photoFrame(dt);
   }
 
   update(dt) {
+    this.heldImpactFrame = false;
     this.time += dt;
     this.stateTime += dt;
+    const committed = !this.putting && (this.state === 'charge' || this.state === 'swing' ||
+      (this.state === 'flight' && !this.shot?.putt && this.stateTime < 0.45));
+    this._swingZoom += (Number(committed) - this._swingZoom) * (1 - Math.exp(-8 * dt));
+    const celebrating = ['petting', 'eatTreat', 'happyHop'].includes(this.dog.state) || this.dog.rewardHold > 2;
+    const focus = celebrating && !this._dogFocusCancelled && this.dog.group.visible;
+    this._dogFocusWeight += (Number(focus) - this._dogFocusWeight) * (1 - Math.exp(-5 * dt));
+    if (this.puttStrike) {
+      const strike = this.puttStrike;strike.t += dt;
+      if (strike.t >= strike.dur) { this.puttStrike = null;this.hitPutt(strike.power); }
+    }
     const { ball, world } = this;
 
     switch (this.state) {
@@ -2598,8 +3757,17 @@ export class Game {
         if (v) {
           // For the photo: a little wider and higher, with the friends in frame
           if (this.photo) this.photoFrameCamp(v);
-          else this.rig.orbit(v.x, v.y + 0.95, v.z, 4.3, 0.42, v.angle + Math.sin(this.time * 0.25) * 0.22);
+          else {
+            const camper = this.camper.group.position;
+            const bias = this.rig.portrait ? .45 : .15;
+            const angle = v.angle + Math.sin(this.time * .25) * .22;
+            const side = window.innerWidth >= 960 ? 1.3 : 0;
+            this.rig.orbit(v.x+(camper.x-v.x)*bias - Math.sin(angle)*side, v.y+.88,
+              v.z+(camper.z-v.z)*bias + Math.cos(angle)*side,
+              this.rig.portrait ? 4.8 : 4.3, .42, angle);
+          }
           this.grill.update(dt);
+          this.grill.light.intensity *= 1.22;
         }
         break;
       }
@@ -2607,7 +3775,7 @@ export class Game {
         // A slow turn round your camper and Kuri on the first green, low
         // enough to see the course behind them
         const t = this.titleSpot;
-        const ang = t.angle + Math.sin(this.time * 0.11) * 0.6;
+        const ang = t.angle + (this.camera.aspect < 1 ? 0.21 : window.innerWidth >= 960 && !this.rig.portrait ? 0.16 : 0) + Math.sin(this.time * 0.11) * 0.6;
         if (this.rig.portrait) {
           // Frame the camper and Kuri in the gap the menu actually leaves:
           // between the bottom of the logo and the top of the first button,
@@ -2624,26 +3792,29 @@ export class Game {
           this.titleShift = (this.titleShift ?? 0) + ((H / 2 - band.mid) - (this.titleShift ?? 0)) * Math.min(1, dt * 6);
           this.camera.setViewOffset(window.innerWidth, H, 0, this.titleShift, window.innerWidth, H);
         } else {
-          // Landscape: the menu is on the right, so frame the pair left of centre
-          const side = -1.9, sx = -Math.sin(ang) * side, sz = Math.cos(ang) * side;
+          // Landscape: wide clubhouse menu is on the left, so frame the pair right of centre
+          const side = window.innerWidth >= 960 ? 1.85 : window.innerWidth >= 640 && window.innerHeight > 520 ? 1.55 : 0;
+          const sx = -Math.sin(ang) * side, sz = Math.cos(ang) * side;
           this.rig.orbit(t.x + sx, t.y + 0.68, t.z + sz, 6.4, 0.75, ang);
         }
         break;
       }
       case 'intro': {
         this.rig.flyover(Math.min(1, this.stateTime / (INTRO_TIME - 0.6)));
-        if (this.stateTime > INTRO_TIME) this.endIntro();
+        if (this.stateTime > INTRO_TIME && !this.hud.layer.querySelector('.hole-guide[open]')) this.endIntro();
         break;
       }
       case 'aim': {
         // (the aim has settled after a swing round: work the power out again for the new line)
-        if (this.calStale && performance.now() - this.cal.at > 220) { this.cal.at = 0; this.planDirty = true; }
+        if (this.calStale && this.cal && performance.now() - this.cal.at > 220) { this.cal.at = 0; this.planDirty = true; }
+        if (this.puttCalStale && this.puttCal && performance.now() - this.puttCal.at > 220) { this.puttCal.at = 0; this.planDirty = true; }
         // Keys on a PC: A D (or ← →) to aim, W S for distance (pace on a putt).
         // Held longer, the turn speeds up; Shift for the fine adjustments.
         const k = this.keys;
         const turn = (k.ArrowRight || k.KeyD ? 1 : 0) - (k.ArrowLeft || k.KeyA ? 1 : 0);
         this.turnHeld = turn ? (this.turnHeld || 0) + dt : 0;
         if (turn) {
+          this.cancelDogFocus();
           const ramp = Math.min(3, 1 + this.turnHeld * 1.5) * (k.ShiftLeft || k.ShiftRight ? 0.25 : 1);
           this.aimAngle += turn * dt * (this.putting ? 0.12 : 0.7) * ramp * (this.mods?.backwards ? -1 : 1);
           this.planDirty = true;
@@ -2656,6 +3827,14 @@ export class Game {
       }
       case 'swing': {
         this.aimCamera();
+        if (this.fullStrike) {
+          // Keep the tap's scored timing. Finish the visible release before
+          // launching physics and audio together on the next update.
+          const strike = this.fullStrike;
+          if (strike.t >= .12) this.hitShot(strike.timing);
+          else strike.t = Math.min(.12, strike.t + dt);
+          break;
+        }
         if (this.putting) {
           if (this.charging) {
             const rate = PUTT_METER_RATE * (this.coach ? (this.coach === 'hold' ? 0.7 : this.coach) : this.assists.puttRate) * (this.steady ? 0.65 : 1);
@@ -2683,23 +3862,26 @@ export class Game {
           this.lockGrace = Math.max(0, (this.lockGrace || 0) - dt);
           const sw = this.swing;
           let step = dt * (this.coach ? (this.coach === 'hold' ? 0.75 : this.coach) : this.assists.tempo) * (this.steady ? 0.7 : 1);
-          if (this.coach === 'hold' || this.steady) {
-            // Coached first swing: the marker stops where the tap belongs and
-            // waits. Steady mode: it pauses on the strike line for half a second
-            const atPower = this.coach === 'hold' && sw.phase === 'power' && this.idealPower && sw.marker >= this.idealPower;
-            const atLine = sw.phase === 'accuracy' && sw.marker <= SWING.LINE + 0.6 && sw.marker > SWING.LINE - 2;
-            if ((atPower || atLine) && (this.coach === 'hold' || this.dwell < 0.55)) {
-              step = 0;
-              sw.marker = atPower ? this.idealPower : SWING.LINE;
-              this.dwell += dt;
-              if (this.coachHeld !== sw.phase) {
-                this.coachHeld = sw.phase;
-                this.dwell = 0;
-                this.hud.setMeterFlag(markerToPercent(sw.marker), 'tap', true);
-              }
-            }
+          // The opening full-power backswing has no required tap. Bring the
+          // player to the coached accuracy sweep while the club winds up.
+          if (this.coach === 'hold' && !this.idealPower && sw.phase === 'power' && !this.steady) step *= 2;
+          const phase = sw.phase;
+          const target = phase === 'power' && this.coach === 'hold' && this.idealPower
+            ? this.idealPower : phase === 'accuracy' && (this.coach === 'hold' || this.steady) ? SWING.LINE : null;
+          const holding = target !== null && this.coachHeld === phase && (this.coach === 'hold' || this.dwell < 0.55);
+          if (holding) {
+            const pause = this.coach === 'hold' ? dt : Math.min(dt, 0.55 - this.dwell);
+            this.dwell += pause;
+            step *= dt > 0 ? (dt - pause) / dt : 0;
           }
-          const event = swingStep(this.swing, step);
+          const event = swingStep(sw, step * this.relicMods.swingSpeedMul);
+          if (target !== null && this.coachHeld !== phase && sw.phase === phase &&
+              (phase === 'power' ? sw.marker >= target : sw.marker <= target)) {
+            sw.marker = target;
+            this.coachHeld = phase;
+            this.dwell = 0;
+            this.hud.setMeterFlag(markerToPercent(target), 'tap', true);
+          }
           this.hud.updateSwingMeter(this.swing);
           if (event) this.handleSwingEvent(event);
         }
@@ -2713,8 +3895,12 @@ export class Game {
         break;
       case 'nabe': {
         const v = this.campView;
-        this.rig.orbit(v.x, v.y + 0.25, v.z, 1.75, 1.45, v.angle + 0.35);
+        const portrait = this.camera.aspect < 0.85;
+        const served = this.nabe.done;
+        this.rig.orbit(v.x, v.y + (served ? 0.60 : 0.20), v.z,
+          portrait ? 1.15 : 0.91, served ? 1.03 : 1.13, v.angle + 0.35);
         this.grill.update(dt);
+        for (const flame of this.grill.flames) flame.scale.y *= this.nabe.lowFire && this.nabe.canAdjustFire ? 0.23 : 0.52;
         break;
       }
       case 'cook': {
@@ -2737,20 +3923,19 @@ export class Game {
         break;
       }
       case 'settle':
-        if (this.shot?.putt) this.rig.watch(ball); else if (this.rig.mode === 'landing') this.rig.landing(ball, this.plan, this.shot.fromX, this.shot.fromZ);
+        if (this.shot?.putt && !this.shot.closePutt) this.rig.watch(ball); else if (this.rig.mode === 'landing') this.rig.landing(ball, this.plan, this.shot.fromX, this.shot.fromZ, dt);
         if (this.stateTime > this.settleFor) this.afterSettle();
         break;
       case 'holed':
         // A gentle drift, not a full orbit: the scene stays composed
         this.celebrateAngle += dt * 0.12;
-        this.rig.orbit(world.cup.x, world.cup.y + 1.15, world.cup.z, 5.0, 0.9, this.celebrateAngle);
+        if (!this.shot?.closePutt) this.rig.orbit(world.cup.x, world.cup.y + 1.15, world.cup.z, 5.0, 0.9, this.celebrateAngle);
         if (!this.announced && this.stateTime > 0.45) {
           this.announced = true;
           const d = this.strokes - world.spec.par;
           this.hud.callout(scoreName(this.strokes, world.spec.par), d < 0 ? 'gold' : d > 0 ? 'bad' : '');
-          this.audio.fanfare(d <= -2 ? 3 : d === -1 ? 2 : d === 0 ? 1 : 0);
         }
-        if (this.stateTime > 2.6) this.finishHole();
+        if (this.stateTime > (this.shot?.closePutt ? 1.75 : 2.6)) this.finishHole();
         break;
       case 'result': {
         // With friends still out there, the wait is a show: the card tucks
@@ -2761,8 +3946,6 @@ export class Game {
           this.celebrateAngle += dt * 0.08;
           this.rig.orbit(world.cup.x, world.cup.y, world.cup.z, 9, 4, this.celebrateAngle);
         }
-        this.hud.setAutoProgress(this.stateTime / 9);
-        if (this.stateTime > 9 && !this.net.active) this.nextHole?.();
         break;
       }
       default:
@@ -2770,34 +3953,63 @@ export class Game {
     }
   }
 
-  aimCamera() {
-    const { ball } = this;
+  aimCamera(ball = this.ball) {
     const dirX = Math.cos(this.aimAngle), dirZ = Math.sin(this.aimAngle);
-    // Setting the length: pull up and back so the whole path is on screen
-    if (this.state === 'aim' && this.previewUntil > performance.now() && this.previewPts?.length >= 6) {
+    if (this.state === 'aim' && this.shotPlanOpen && this.previewPts?.length >= 6) {
       this.rig.frame(ball, dirX, dirZ, this.previewPts);
       return;
     }
     // Ready on the tee, waiting for the others: the whole tee in the picture, to watch everyone hit
-    // (and it stays there through my swing: the meter is on screen, and the
-    // whole tee swinging at once is the moment worth seeing)
     const tee = this.onTee && this.net.active && this.net.players.length > 1 && !this.putting;
-    if (tee && ((this.state === 'aim' && this.net.status.get(this.net.myId) === 'ready') || this.state === 'swing')) {
+    if (tee && this.state === 'aim' && this.net.status.get(this.net.myId) === 'ready') {
       const spots = this.net.teeSpots();
       if (spots.length) { this.rig.gallery(ball, dirX, dirZ, spots); return; }
     }
     // Crazy golf: from above, to line up the rebounds
     if (this.putting && this.world.lane && this.previewPts?.length >= 6) { this.rig.birdseye(ball, dirX, dirZ, this.previewPts); return; }
     if (this.putting) {
-      this.rig.putt(ball, dirX, dirZ, this.targetDist);
+      this.rig.putt(ball, dirX, dirZ, this.targetDist, 0, this.camper.look.model === 'golfer' ? this.addressSpot() : null);
     } else {
       const reach = this.idealPower ? this.targetDist : distanceAt(this.club, 100, this.lie.speedFactor);
-      this.rig.aim(ball, dirX, dirZ, reach);
+      this.rig.aim(ball, dirX, dirZ, reach, { swingZoom: this._swingZoom, dogFocus: this.dogCameraFocus(),
+        landing: this.landing, arcCrown: this.onTee ? this.teeArcCrown : null });
+      if (this.camper.presentationScale) this.rig.frameHuman(ball, dirX, dirZ, this.addressSpot(ball));
     }
+  }
+
+  dogCameraFocus() {
+    return { pos: this.dog.pos, camperPos: this.camper.group.position, weight: this._dogFocusWeight };
+  }
+
+  updateCreatorVisibility() {
+    // Trying on outfits, nothing of the course may stand in front of the camper
+    // (an upright phone pulls the camera back past the pin: the flagpole filled the view)
+    const creator = this.state === 'creator';
+    this.scenery.flag.visible = !creator;
+    this.scenery.groundCover.visible = !creator;
+    if (creator && this.nightGlow) this.nightGlow.visible = false;
   }
 
   updateVisuals(dt) {
     const { ball, world, camera } = this;
+    if (this._dogFocusWeight > 0.01 && !this.photo &&
+        (['summary', 'title', 'settle'].includes(this.state) || (this.putting && this.state === 'aim'))) {
+      const camper = this.camper.group;
+      this._dogBasePos ??= new THREE.Vector3();
+      this._dogBaseLook ??= new THREE.Vector3();
+      this._dogBasePos.copy(this.rig.wantPos);
+      this._dogBaseLook.copy(this.rig.wantLook);
+      if (this.state === 'summary' && this.campView) {
+        const dog = this.dog.pos;
+        this.rig.orbit((camper.position.x + dog.x) / 2, dog.y + .82,
+          (camper.position.z + dog.z) / 2, this.rig.portrait ? 3.7 : 3.2, .65, this.campView.angle);
+      } else {
+        this.rig.aim(camper.position, Math.sin(camper.rotation.y), Math.cos(camper.rotation.y), 0,
+          { swingZoom: 0, dogFocus: { ...this.dogCameraFocus(), weight: 1 } });
+      }
+      this.rig.wantPos.lerp(this._dogBasePos, 1 - this._dogFocusWeight);
+      this.rig.wantLook.lerp(this._dogBaseLook, 1 - this._dogFocusWeight);
+    }
     // Watching a friend's ball overrides whatever camera the state wanted
     this.net.watchCamera();
     this.rig.update(dt);
@@ -2812,7 +4024,13 @@ export class Game {
     const air = this.state === 'flight' && ball.mode === 'air';
     // (and never past 4×: from a camera parked behind the golfer, a ball 150
     // yards out drawn 12× was a beach ball on the green. The halo carries it.)
-    const want = Math.max(1.4, Math.min(4, camDist / (this.rig.portrait ? 8.5 : 11)));
+    let want = this.camper.look.model === 'golfer'
+      ? Math.max(.85, Math.min(2.0, camDist / (this.rig.portrait ? 12 : 15)))
+      : Math.max(1.4, Math.min(4, camDist / (this.rig.portrait ? 8.5 : 11)));
+    if (this.rig.mode === 'birdseye' || (this.rig.mode === 'putt' && this.toPin <= 5)) {
+      const unitsPerPixel = 2 * camDist / (this.camera.projectionMatrix.elements[5] * window.innerHeight);
+      want = Math.max(want, 4.5 * unitsPerPixel / BALL_R);
+    }
     // Shrink at once (camera cuts), grow smoothly (ball flying away)
     this.ballScale = want < this.ballScale ? want : this.ballScale + (want - this.ballScale) * Math.min(1, dt * 8);
     const s = this.ballScale;
@@ -2858,7 +4076,32 @@ export class Game {
     // Sun follows the action so one shadow map covers it
     const fx = Math.round(this.rig.look.x / 8) * 8, fz = Math.round(this.rig.look.z / 8) * 8;
     this.sun.target.position.set(fx, 0, fz);
+    const ws = this.weather.update(dt, camera, world.spec.wind);
+    this.sky.applyWeather(ws);
     this.sky.update(dt, this.time);
+    // Keep the course palette, with a quieter background behind the outfit swatches.
+    if (this.state === 'creator') {
+      this.scene.fog.near = 8;
+      this.scene.fog.far = Math.min(this.scene.fog.far, 88);
+    }
+    this.scenery.setWeather(ws);
+    this.terrain.userData.wetnessUniform.value = ws.wetness;
+    this.applyWeatherPhysics(ws);
+    if (ws.kind !== this._lastWeatherKind) {
+      this._lastWeatherKind = ws.kind;
+      this.hud.setWeather(ws);
+    }
+    if (this.time >= this.weatherNotifyAt) {
+      this.weatherNotifyAt = this.time + 0.5;
+      const key = ws.kind + Math.round(ws.intensity * 10);
+      if (key !== this.weatherKey) {
+        this.weatherKey = key;
+        this.hud.setWeather(ws);
+        this.audio.setWeatherAmbience(ws.kind, ws.intensity, world.biome.id);
+        this.music.setContext({ biome: world.biome.id, weather: ws.kind });
+      }
+      this.syncDogHud();
+    }
     const light = this.sky.lightDir;
     this.sun.position.set(fx + light.x * 260, light.y * 260, fz + light.z * 260);
 
@@ -2874,14 +4117,53 @@ export class Game {
       }
     }
     this.updateCamper(dt);
-    this.dog.update(dt);
-    this.forage.update(dt);
+    const caster = this.camper.group, shadow = this.camperShadow;
+    shadow.visible = caster.visible && this.camper.look.model === 'golfer';
+    if (shadow.visible) {
+      const {x,z} = caster.position;
+      shadow.position.set(x,this.world.heightAt(x,z)+.025,z);
+      shadow.rotation.z = Math.atan2(this.world.heightAt(x+.15,z)-this.world.heightAt(x-.15,z),.3);
+      shadow.rotation.x = -Math.atan2(this.world.heightAt(x,z+.15)-this.world.heightAt(x,z-.15),.3);
+    }
+    updateCreatorContactShadow(shadow, caster, this.world, this.state === 'creator');
+    if (this.driverRecording && !this.paused) {
+      if (this.state === 'swing' || this.follow?.driver) this.driverRecording.sample(this, dt);
+      else {
+        if (this.driverRecording.struck && this.driverRecording.frames.length > 1) this.lastDrive = this.driverRecording;
+        this.driverRecording = null;
+      }
+    }
+    const hadBuff = this.dog.remainingHoles > 0;
+    if (this.state === 'creator') {
+      const view = this.creatorView;
+      const x = view.x + Math.sin(view.angle) * 0.9, z = view.z - Math.cos(view.angle) * 0.9;
+      this.dog.pos.set(x, world.heightAt(x, z), z);
+      this.dog.group.position.copy(this.dog.pos);
+      this.dog.group.rotation.y = Math.atan2(camera.position.x - x, camera.position.z - z);
+      this.dog.group.visible = !this.creatorCloseUp;
+      this.dog.model.update(dt, 'sit', 0);
+      this.dog.updateShadow();
+      this.dog.model.setGlow(this.sky.night);
+    } else {
+      this.dog.update(dt);
+      const visible = this.dogDockVisible();
+      if (visible !== this.dogHudVisible || this.dog.canInteract() !== this.dogHudInteractive) this.syncDogHud();
+    }
+    if (!hadBuff && this.dog.remainingHoles && this.round?.run && this.state !== 'summary') {
+      this.round.run.buffHole = this.round.index;
+      this.planDirty = true;
+      this.saveRoundProgress();
+    }
+    this.forage.update(dt, Boolean(this.dog?.getTreatBuff?.()?.forageBoost));
     this.skip.update(dt);
     this.nabe.update(dt);
     this.net.update(dt);
     // The course's own sound: quieter under menus and minigames
     const busy = this.paused || ['fishing', 'cook', 'nabe', 'creator'].includes(this.state);
-    this.audio.ambience(dt, { night: this.sky.night, wind: this.world?.spec.wind.speed || 0, level: busy ? 0.15 : this.state === 'title' ? 0.6 : 1 });
+    const wind = world.spec.wind, right = camera.matrixWorld.elements;
+    const across = right[0] * (ws.gustX + wind.x * ws.windMul) + right[2] * (ws.gustZ + wind.z * ws.windMul);
+    this.audio.ambience(dt, { night: this.sky.night, wind: wind.speed, weatherState: ws, windPan: Math.tanh(across / 9),
+      level: busy ? 0.15 : this.state === 'title' ? 0.6 : 1 });
     updateScenery(this.scenery, this.time, dt, this.sky);
     updateCave(this.cave, this.time);
     if (this.myCloud) { const p = this.camper.group.position; this.myCloud.visible = this.camper.group.visible; updateRainCloud(this.myCloud, dt, p.x, p.y, p.z, this.camper.group.scale.x, this.time, this.camera); }
@@ -2891,29 +4173,30 @@ export class Game {
     this.gimmicks.update(dt, this.time);
     this.ballMesh.material.emissiveIntensity = 0.42 + night * 0.9;
     // (gentler on the green, where the camera is close and it would bleach the turf)
-    this.ballLight.intensity = this.ballMesh.visible ? night * (this.putting || ball.surface === 'green' ? 1.6 : 7) : 0;
+    this.ballLight.intensity = this.ballMesh.visible ? ballLightIntensity(night, this.putting || ball.surface === 'green', world?.spec?.biome) : 0;
     this.ballLight.position.set(this.ballMesh.position.x, this.ballMesh.position.y + 0.7, this.ballMesh.position.z);
     this.camper.setGlow(night);
     for (const o of this.net.others.map.values()) o.camper.setGlow(night);
     const onGreen = this.round && (this.putting || ball.surface === 'green') && this.state !== 'intro' && this.state !== 'title';
-    updateFlag(this.scenery.flag, this.time, onGreen && this.state !== 'holed' && this.state !== 'result', camera);
-    // Trying on outfits, nothing of the course may stand in front of the camper
-    // (an upright phone pulls the camera back past the pin: the flagpole filled the view)
-    const creator = this.state === 'creator';
-    this.scenery.flag.visible = !creator;
-    if (creator && this.nightGlow) this.nightGlow.visible = false;
+    const closeFinish = this.state === 'holed' && this.shot?.closePutt;
+    updateFlag(this.scenery.flag, this.time, closeFinish || (onGreen && this.state !== 'holed' && this.state !== 'result'), camera);
+    this.updateCreatorVisibility();
+    this.aimOverlay.visible = this._dogFocusWeight <= 0.08;
+    this.effects.setBallContrast?.(ball, world?.spec?.biome === 'snow' && (this.state === 'aim' || this.state === 'charge'));
     this.effects.update(dt, this.time);
 
     if (!this.round) return;
 
     // HUD that tracks the 3D scene
-    const showTag = (this.state === 'aim' || this.state === 'swing') && !this.putting;
+    const showTag = this.aimOverlay.visible && this.state === 'aim' && !this.putting;
+    let visiblePinDistance = null;
     if (showTag) {
       this._v = this._v || new THREE.Vector3();
       this._v.set(world.cup.x, world.cup.y + 4.1, world.cup.z).project(camera);
-      const visible = this._v.z < 1 && Math.abs(this._v.x) < 1.1;
+      const visible = this._v.z < 1 && Math.abs(this._v.x) < 1 && Math.abs(this._v.y) < 1;
       const d = Math.hypot(world.cup.x - ball.x, world.cup.z - ball.z);
-      this.hud.setPinTag(`${Math.round(d)}y`, (this._v.x * 0.5 + 0.5) * window.innerWidth, (-this._v.y * 0.5 + 0.5) * window.innerHeight, visible);
+      if (visible) visiblePinDistance = d;
+      this.hud.setPinTag(`⚑ Pin ${Math.round(d)}y`, (this._v.x * 0.5 + 0.5) * window.innerWidth, (-this._v.y * 0.5 + 0.5) * window.innerHeight, visible);
     } else {
       this.hud.setPinTag('', 0, 0, false);
     }
@@ -2926,7 +4209,10 @@ export class Game {
       this._v2.set(at.x, lp ? lp.top + 0.3 : world.heightAt(at.x, at.z) + 0.2, at.z).project(camera);
       const visible = this._v2.z < 1 && Math.abs(this._v2.x) < 1.05 && Math.abs(this._v2.y) < 1.05;
       const d = Math.hypot(at.x - ball.x, at.z - ball.z);
-      this.hud.setLandTag(lp ? `🍄 BOING · ${Math.round(d)}y` : `${Math.round(d)}y`, (this._v2.x * 0.5 + 0.5) * window.innerWidth, (-this._v2.y * 0.5 + 0.5) * window.innerHeight, visible);
+      const merged = visiblePinDistance !== null && (Math.abs(d - visiblePinDistance) <= 2 || Math.hypot(at.x - world.cup.x, at.z - world.cup.z) <= 3);
+      const surface = this.rest?.surface;
+      const label = lp ? 'Bounce pad' : surface ? surface[0].toUpperCase() + surface.slice(1) : 'Finish';
+      this.hud.setLandTag(`◎ ${label} ~${Math.round(d)}y`, (this._v2.x * 0.5 + 0.5) * window.innerWidth, (-this._v2.y * 0.5 + 0.5) * window.innerHeight, visible && !merged);
     } else {
       this.hud.setLandTag('', 0, 0, false);
     }
@@ -2941,7 +4227,8 @@ export class Game {
       this.mapTimer = (this.mapTimer || 0) - dt;
       if (this.mapTimer <= 0) {
         this.mapTimer = 0.08;
-        this.hud.drawMinimap(world, ball, this.state === 'flight' ? null : this.landing);
+        const aiming = this.state !== 'flight';
+        this.hud.drawMinimap(world, ball, aiming ? this.landing : null, aiming && world.lane ? this.previewPts : null);
       }
     }
   }
@@ -2988,13 +4275,11 @@ export class Game {
     this.frameTimes.length = 0;
     if (avg <= 1 / 42) return;
     if (this.pixelRatio > 1) {
-      this.pixelRatio = Math.max(1, this.pixelRatio - 0.25);
-      this.renderer.setPixelRatio(this.pixelRatio);
+      this.qualityPixelCap = Math.max(1, this.pixelRatio - 0.25);
       this.resize();
     } else if (this.sun.castShadow) {
       // Last resort: real shadows go, the ball's blob shadow stays
       this.sun.castShadow = false;
-      this.renderer.shadowMap.needsUpdate = true;
     }
   }
 }
