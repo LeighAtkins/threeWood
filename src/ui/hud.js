@@ -786,7 +786,7 @@ export class Hud {
           <button data-a="grill">GRILL</button>
           <button data-a="hotpot">HOT POT</button>
           <button class="music-toggle" data-a="music">${musicLabel(music)}</button>
-        </div><div class="title-foot">${best ? `Best 18 · ${vsPar(best.score)}<br>` : ''}<span class="title-weather">${weather ? weatherHtml(weather) : this.weather.innerHTML}</span>Course ${esc(seed)}${sky ? ` · ${sky}` : ''}</div></div></details></div>
+        </div><div class="title-foot">${best ? `Best 18 · ${vsPar(best.score)}<br>` : ''}<span class="title-weather">${weather ? weatherHtml(weather) : this.weather.innerHTML}</span>Course ${esc(seed)}${sky ? ` · ${sky}` : ''}<br><a href="/music/credits.txt" target="_blank" rel="noopener">Music credits</a></div></div></details></div>
       </div>`);
     node.addEventListener('click', (e) => {
       const a = e.target.closest('[data-a]')?.dataset.a;

@@ -4,7 +4,6 @@ import { Hud } from '../src/ui/hud.js';
 import { EVENTS } from '../src/core/events.js';
 import { Music } from '../src/music.js';
 import { Audio } from '../src/audio.js';
-import { MusicRig } from '../src/musicRig.js';
 
 function overlayFixture(t) {
   const controls = new Map();
@@ -111,20 +110,21 @@ test('hidden weather releases the rain loop, suppresses thunder, and restores on
   assert.equal(restore.mock.callCount(), 1);
 });
 
-test('music gain feeds the same limiter as SFX without using the SFX gain', async t => {
-  const gainNode = () => ({ gain: {}, connect(target) { this.target = target; } });
-  const audio = Object.create(Audio.prototype);
-  audio.ctx = { createGain: gainNode, destination: {} };
-  assert.equal(audio.getOutputNode(), audio.ctx.destination);
-  audio.master = gainNode();
-  audio.limiter = {};
-  const out = { ...gainNode(), disconnect() {} };
-  t.mock.method(MusicRig, 'create', async () => ({
-    out, transport: {}, setLevel() {}, setMuffled() {}, setContext() {},
-  }));
-  const music = Object.assign(Object.create(Music.prototype), { audio, volume: 0.4, context: {} });
-  await music.load();
-  assert.equal(out.target, music.volumeGain);
+test('recorded music feeds the shared limiter through an independent volume control', t => {
+  const gainNode = () => ({ gain: {}, connect(target) { this.target = target; return target; } });
+  const source = gainNode();
+  const audio = Object.assign(Object.create(Audio.prototype), {
+    ctx: { createGain: gainNode, createBiquadFilter: () => ({ ...gainNode(), Q: {} }), createMediaElementSource: () => source },
+    master: gainNode(), limiter: gainNode(),
+  });
+  const previous = globalThis.window;
+  globalThis.window = { Audio: class { addEventListener() {} } };
+  t.after(() => { globalThis.window = previous; });
+  const music = Object.assign(Object.create(Music.prototype), { audio, volume: 0.4 });
+  music.connect();
+  assert.ok(music.player.loop);
+  assert.equal(source.target, music.filter);
+  assert.equal(music.mix.target, music.volumeGain);
   assert.equal(music.volumeGain.gain.value, 0.4);
   assert.equal(music.volumeGain.target, audio.limiter);
   assert.equal(music.getTelemetry().sharedLimiter, true);
@@ -146,14 +146,30 @@ test('club contact briefly ducks music and restores the selected volume', () => 
   assert.equal(events.length, 2);
 });
 
-test('music skips expired transport ticks and resumes on the next scheduled sixteenth', () => {
-  const played = [];
-  const rig = Object.assign(Object.create(MusicRig.prototype), {
-    pos: 14, level: 0, nextBiome: null,
-    transport: { context: { currentTime: 4, sampleRate: 48000 },
-      bpm: { getValueAtTime(time) { played.push(time); return 160; } } },
+test('hiding the tab cancels a pending scene change and respects the music switch on return', t => {
+  const previous = globalThis.document;
+  globalThis.document = { hidden: false };
+  t.after(() => { globalThis.document = previous; });
+  const player = { paused: false, currentTime: 12, pause() { this.paused = true; },
+    play() { this.paused = false; return Promise.resolve(); } };
+  const gain = { setTargetAtTime() {}, setValueAtTime() {} };
+  const music = Object.assign(Object.create(Music.prototype), {
+    player, enabled: true, track: '/music/bossa-antigua.mp3', scene: 'campfire',
+    audio: { ctx: { currentTime: 20 } }, mix: { gain }, filter: { frequency: gain }, positions: new Map(),
   });
-  for (const time of [3.8, 3.9, 4.001, 4.09]) rig.step(time);
-  assert.equal(rig.pos, 18);
-  assert.deepEqual(played, [4.09]);
+  music.sync();
+  assert.ok(music.transition);
+  document.hidden = true;
+  music.sync();
+  assert.ok(player.paused);
+  assert.equal(music.transition, null);
+  document.hidden = false;
+  music.enabled = false;
+  music.sync();
+  assert.ok(player.paused);
+  music.enabled = true;
+  music.sync();
+  assert.equal(player.src, '/music/porch-swing-days.mp3');
+  assert.equal(music.positions.get('/music/bossa-antigua.mp3'), 12);
+  assert.equal(player.paused, false);
 });

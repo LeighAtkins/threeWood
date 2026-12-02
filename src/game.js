@@ -716,7 +716,6 @@ export class Game {
       if (id) {
         run.relics.push(id);
         this.audio.playRelicPick(RELICS[id].rarity);
-        this.music.playStinger('relic');
       }
       if (purchased) {
         if (!round.mysteryDraft.scheduled) delete round.pendingDraft;
@@ -1610,7 +1609,6 @@ export class Game {
       onTreatReward: () => {
         announced = true;
         this.warmKuri();
-        this.music.playStinger('treat');
         if (['aim', 'settle', 'title', 'summary'].includes(this.state)) {
           this.hud.callout(bondLabel ? `KURI · ${bondLabel.toUpperCase()}! (+25% ★)` : 'HAPPY KURI! +25% ★', 'gold');
         }
@@ -3241,8 +3239,6 @@ export class Game {
     const under = par - this.strokes;
     const style = this.strokes === 1 ? 'ace' : under >= 2 ? 'eagle' : under === 1 ? 'birdie' : 'par';
     this.audio.holed(this.strokes === 1 ? 4 : Math.max(0, Math.min(3, under + 1)));
-    if (under > 0) this.music.playStinger(under >= 2 ? 'eagle' : 'birdie');
-    else this.music.accent();
     this.sink = 0.001;
     this.timeScale = 1;
     this.effects.celebrate(world.cup.x, world.cup.y, world.cup.z, style);
@@ -3622,6 +3618,9 @@ export class Game {
   /** The pond reopens after each practice catch until the player chooses Done. */
   practiceFishing(onClose) {
     const a = this.audio;
+    const previousScene = this.music.scene;
+    this.music.setMuffled(false);
+    this.music.setScene('fishing');
     this.hud.clearLayer();
     const next = () => this.fishing.start({
       mode: 'practice',
@@ -3631,7 +3630,11 @@ export class Game {
         catch: () => a.reward(4), fish: () => a.reward(0), miss: () => a.penalty(),
       },
       onDone: next,
-      onClose,
+      onClose: () => {
+        this.music.setScene(previousScene);
+        this.music.setMuffled(this.paused);
+        onClose();
+      },
     });
     next();
   }
@@ -4098,7 +4101,6 @@ export class Game {
         this.weatherKey = key;
         this.hud.setWeather(ws);
         this.audio.setWeatherAmbience(ws.kind, ws.intensity, world.biome.id);
-        this.music.setContext({ biome: world.biome.id, weather: ws.kind });
       }
       this.syncDogHud();
     }
